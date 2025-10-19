@@ -1,0 +1,15 @@
+{
+  "name": "webnovel-ws-monorepo",
+  "private": true,
+  "scripts": {
+    "build": "bun run --workspaces build"
+  },
+  "workspaces": [
+    "auth-protobuf-ts",
+    "common-protobuf-ts"
+  ],
+  "overrides": {
+    "auth-proto-buf-ts": "./auth-protobuf-ts",
+    "common-protobuf-ts": "./common-protobuf-ts"
+  }
+}
