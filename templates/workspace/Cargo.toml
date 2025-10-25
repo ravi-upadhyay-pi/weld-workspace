@@ -1,0 +1,20 @@
+[workspace]
+members = [
+    "auth-service-stub-rust",
+    "stub-rust",
+    "stub-rust-macros"
+]
+
+resolver = "2"
+
+[patch."https://github.com/rmnrp/auth-token"]
+auth-token = { path = "auth-token" }
+
+[patch."https://github.com/rmnrp/stub-rust-macros"]
+stub-rust-macros = { path = "stub-rust-macros" }
+
+[patch."https://github.com/rmnrp/stub-rust"]
+stub-rust = { path = "stub-rust" }
+
+[patch."https://github.com/rmnrp/auth-service-stub-rust"]
+auth-service-stub-rust = { path = "auth-service-stub-rust" }

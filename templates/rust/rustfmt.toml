@@ -1,0 +1,117 @@
+edition = "2021"
+
+max_width = 100
+
+hard_tabs = false
+
+tab_spaces = 4
+
+newline_style = "Unix"
+
+use_small_heuristics = "Default"
+
+fn_params_layout = "Tall"
+
+brace_style = "SameLineWhere"
+
+control_brace_style = "AlwaysNextLine"
+
+trailing_semicolon = true
+
+trailing_comma = "Vertical"
+
+match_block_trailing_comma = true
+
+blank_lines_upper_bound = 2
+
+blank_lines_lower_bound = 0
+
+edition_guide = "2021"
+
+merge_derives = true
+
+use_try_shorthand = false
+
+use_field_init_shorthand = false
+
+imports_granularity = "Crate"
+
+group_imports = "StdExternalCrate"
+
+reorder_imports = true
+
+reorder_modules = true
+
+reorder_impl_items = false
+
+type_punctuation_density = "Wide"
+
+space_before_colon = false
+
+space_after_colon = true
+
+spaces_around_ranges = false
+
+binop_separator = "Front"
+
+remove_nested_parens = true
+
+combine_control_expr = true
+
+struct_lit_single_line = true
+
+struct_variant_field_align_threshold = 20
+
+enum_discrim_align_threshold = 0
+
+match_arm_consecutive_attributes = "Unwrapped"
+
+match_arm_leading_pipes = "Never"
+
+short_array_element_width_threshold = 10
+
+array_layout = "Vertical"
+
+doc_list_spacing = "Loose"
+
+doc_comment_code_block_width = 80
+
+comment_width = 80
+
+wrap_comments = false
+
+format_code_in_doc_comments = true
+
+doc_comment_additional_prefix = "///"
+
+normalize_comments = true
+
+normalize_doc_attributes = true
+
+format_strings = true
+
+format_macro_matchers = true
+
+format_macro_bodies = true
+
+skip_children = false
+
+disable_all_formatting = false
+
+color = "Auto"
+
+required_version = "1.4.36"
+
+unstable_features = false
+
+emit = "Files"
+
+backup = false
+
+check = false
+
+write_mode = "Overwrite"
+
+file_lines = "Unix"
+
+line_ending = "LF"
