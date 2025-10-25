@@ -5,8 +5,8 @@
     "build": "bun run --workspaces build"
   },
   "workspaces": [
-    "auth-protobuf-ts",
-    "common-protobuf-ts"
+    "common-protobuf-ts",
+    "auth-protobuf-ts"
   ],
   "overrides": {
     "auth-proto-buf-ts": "./auth-protobuf-ts",
