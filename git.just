@@ -1,7 +1,25 @@
-USER := "rmnrp"
+import 'vars.just'
 
-repo-create repo_name template="rust":
+USER := GIT_USER
+
+add repo_name:
   #!/bin/bash -eu
+  cd {{invocation_directory()}}
+  git clone git@github.com:{{USER}}/{{repo_name}}.git
+
+all cmd:
+  #!/bin/bash -eu
+  cd {{invocation_directory()}}
+  find . -type d -name ".git" | sort | while read gitdir; do
+    repo=$(dirname "$gitdir")
+    echo -e "🚀 ${repo#./}"
+    (cd "$repo" && {{cmd}})
+    echo ""
+  done
+
+create repo_name template="rust":
+  #!/bin/bash -eu
+  cd {{invocation_directory()}}
   if [ -d "{{repo_name}}" ]; then
     echo "⛔️ Error: Directory '{{repo_name}}' already exists." >&2
     exit 1
@@ -16,24 +34,15 @@ repo-create repo_name template="rust":
   git remote set-head origin main
   echo "✅ Done. Repo '{{repo_name}}' created and pushed."
 
-repo-delete repo_name:
+delete repo_name:
+  #!/bin/bash -eu
+  cd {{invocation_directory()}}
   gh repo delete "{{USER}}/{{repo_name}}" --yes
   rm -rf {{repo_name}}
 
-repo-rename old_name new_name:
+rename old_name new_name:
   #!/bin/bash -eu
+  cd {{invocation_directory()}}
   mv {{old_name}} {{new_name}}
   cd {{new_name}}
   gh repo rename "{{new_name}}" --yes
-
-repo-add repo_name:
-  git clone git@github.com:{{USER}}/{{repo_name}}.git
-
-repo-all cmd:
-  #!/bin/bash -eu
-  find . -type d -name ".git" | sort | while read gitdir; do
-    repo=$(dirname "$gitdir")
-    echo -e "🚀 ${repo#./}"
-    (cd "$repo" && {{cmd}})
-    echo ""
-  done
