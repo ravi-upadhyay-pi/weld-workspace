@@ -9,7 +9,7 @@ const LINE_SEPARATOR: &str = "-----------------------------------------------";
 const UNCOMMITTED_SECTION_SYMBOL: &str = "🚨";
 const OUT_OF_SYNC_SECTION_SYMBOL: &str = "⚠️";
 const CLEAN_SECTION_SYMBOL: &str = "✅";
-const REPO_SYMBOL: &str = "📁";
+pub const REPO_SYMBOL: &str = "📁";
 const EMOJI_AHEAD: &str = "⬆️";
 const EMOJI_BEHIND: &str = "⬇️";
 const EMOJI_DIVERGED: &str = "🔄";
@@ -70,7 +70,7 @@ pub fn status(remote: &str) -> Result<()> {
   Ok(())
 }
 
-fn find_git_repos(dir: &str) -> Result<Vec<std::path::PathBuf>> {
+pub fn find_git_repos(dir: &str) -> Result<Vec<std::path::PathBuf>> {
   let mut repos = Vec::new();
   let current_dir = Path::new(dir);
   if current_dir.join(".git").is_dir() {

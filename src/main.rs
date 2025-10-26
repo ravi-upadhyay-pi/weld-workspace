@@ -16,6 +16,8 @@ mod package;
 mod rust;
 
 use crate::commands::Commands;
+use crate::git::find_git_repos;
+use crate::git::REPO_SYMBOL;
 use crate::package::get_package_handler;
 
 #[tokio::main]
@@ -51,6 +53,7 @@ fn handle(command: Commands) -> Result<()> {
     } => handle_rename(old_name, new_name, get_user(user)?, yes),
     Commands::Remove { repo_name } => handle_remove(repo_name),
     Commands::Status { remote } => handle_status(&remote),
+    Commands::All { command } => handle_all(command),
   }
 }
 
@@ -145,6 +148,22 @@ fn handle_remove(repo_name: String) -> Result<()> {
 
 fn handle_status(remote: &str) -> Result<()> {
   git::status(remote)?;
+  Ok(())
+}
+
+fn handle_all(command: String) -> Result<()> {
+  let repos = find_git_repos(".")?;
+  for repo_path in repos {
+    let repo_name = repo_path
+      .file_name()
+      .map(|n| n.to_string_lossy().to_string())
+      .unwrap_or_else(|| repo_path.to_string_lossy().to_string());
+    info!("{} {}", REPO_SYMBOL, repo_name);
+    let sh = Shell::new()?;
+    sh.change_dir(&repo_path);
+    cmd!(sh, "sh -c {command}").quiet().run()?;
+    println!();
+  }
   Ok(())
 }
 

@@ -61,4 +61,9 @@ pub enum Commands {
     #[arg(short, long, default_value = "origin")]
     remote: String,
   },
+  /// Run a command in all repositories in the workspace
+  All {
+    #[arg()]
+    command: String,
+  },
 }
