@@ -1,59 +1,119 @@
 use anyhow::Result;
-use clap::{Parser, Subcommand};
-use dotenv::dotenv;
-use std::env::var as env_var;
+use clap::Parser;
+use log::info;
+use std::env;
 use std::io::Write;
 
 mod bun;
+mod commands;
 mod git;
+mod package;
 mod rust;
 
-use bun::BunCommands;
-use git::GitCommands;
-use rust::RustCommands;
-
-#[derive(Parser, Debug)]
-#[command(author, version, about, long_about = None)]
-struct Args {
-  #[command(subcommand)]
-  command: Commands,
-}
-
-#[derive(Subcommand, Debug)]
-enum Commands {
-  Git {
-    #[command(subcommand)]
-    git_command: GitCommands,
-  },
-  Bun {
-    #[command(subcommand)]
-    bun_command: BunCommands,
-  },
-  Rust {
-    #[command(subcommand)]
-    rust_command: RustCommands,
-  },
-}
+use crate::commands::Commands;
+use crate::package::get_package_handler;
 
 #[tokio::main]
 async fn main() -> Result<()> {
   env_logger::builder()
     .filter_level(log::LevelFilter::Info)
-    .format(|buf, record| write!(buf, "{}\n", record.args()))
+    .format(|buf, record| writeln!(buf, "{}", record.args()))
     .init();
-  dotenv().ok();
-  let args = Args::parse();
-  let github_user = env_var("GITHUB_USER").unwrap_or("rmnrp".into());
-  match args.command {
-    Commands::Git { git_command } => {
-      git::handle_git(git_command, &github_user)?;
+  let args = Commands::parse();
+  handle(args)?;
+  Ok(())
+}
+
+fn handle(command: Commands) -> Result<()> {
+  match command {
+    Commands::Add { repo_name, user } => {
+      let user = user.unwrap_or_else(get_default_user);
+      handle_add(repo_name, user)
     }
-    Commands::Bun { bun_command } => {
-      bun::handle_bun(bun_command, &github_user)?;
+    Commands::Create {
+      repo_name,
+      template,
+      user,
+    } => {
+      let user = user.unwrap_or_else(get_default_user);
+      handle_create(repo_name, template, user)
     }
-    Commands::Rust { rust_command } => {
-      rust::handle_rust_command(rust_command, &github_user)?;
+    Commands::Delete { repo_name, user } => {
+      let user = user.unwrap_or_else(get_default_user);
+      handle_delete(repo_name, user)
     }
+    Commands::Rename {
+      old_name,
+      new_name,
+      user,
+    } => {
+      let user = user.unwrap_or_else(get_default_user);
+      handle_rename(old_name, new_name, user)
+    }
+    Commands::Remove { repo_name } => handle_remove(repo_name),
   }
+}
+
+fn get_default_user() -> String {
+  env::var("GITHUB_USER").unwrap_or("rmnrp".into())
+}
+
+fn handle_add(repo_name: String, user: String) -> Result<()> {
+  info!(
+    "🔄 Cloning repository '{}' from user '{}'...",
+    repo_name, user
+  );
+  git::clone_repo(&repo_name, &user)?;
+  info!("✅ Repository '{}' cloned successfully.", repo_name);
+  let package = get_package_handler(&repo_name);
+  package.add_to_workspace(&repo_name, &user)?;
+  Ok(())
+}
+
+fn handle_create(repo_name: String, template: String, user: String) -> Result<()> {
+  info!(
+    "🏗️ Creating repository '{}' from template '{}' for user '{}'...",
+    repo_name, template, user
+  );
+  git::create_repo(&repo_name, &template, &user)?;
+  info!(
+    "✅ Repository '{}' created and pushed to GitHub.",
+    repo_name
+  );
+  let package = get_package_handler(&repo_name);
+  package.set_package_name(&repo_name)?;
+  package.add_to_workspace(&repo_name, &user)?;
+  Ok(())
+}
+
+fn handle_delete(repo_name: String, user: String) -> Result<()> {
+  let package = get_package_handler(&repo_name);
+  package.remove_from_workspace(&repo_name)?;
+  info!(
+    "🗑️ Deleting repository '{}' and remote for user '{}'...",
+    repo_name, user
+  );
+  git::delete_repo(&repo_name, &user)?;
+  info!("✅ Repository '{}' deleted successfully.", repo_name);
+  Ok(())
+}
+
+fn handle_rename(old_name: String, new_name: String, user: String) -> Result<()> {
+  let package = get_package_handler(&old_name);
+  package.remove_from_workspace(&old_name)?;
+  package.add_to_workspace(&new_name, &user)?;
+  info!(
+    "🔄 Renaming repository from '{}' to '{}'...",
+    old_name, new_name
+  );
+  git::rename_repo(&old_name, &new_name)?;
+  info!("✅ Repository renamed to '{}'.", new_name);
+  Ok(())
+}
+
+fn handle_remove(repo_name: String) -> Result<()> {
+  info!("🗑️ Removing repository '{}' locally...", repo_name);
+  git::remove_repo(&repo_name)?;
+  info!("✅ Repository '{}' removed successfully.", repo_name);
   Ok(())
 }

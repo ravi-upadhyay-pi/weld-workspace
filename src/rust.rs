@@ -1,77 +1,43 @@
 use anyhow::Result;
-use clap::Subcommand;
+use log::info;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use toml::Value;
 
-use crate::git::{add_repo, create_repo, delete_repo};
+use crate::package::Package;
 
-#[derive(Subcommand, Debug)]
-pub enum RustCommands {
-  Create {
-    #[arg(value_name = "name")]
-    crate_name: String,
-  },
-  Add {
-    #[arg(value_name = "name")]
-    crate_name: String,
-  },
-  Remove {
-    #[arg(value_name = "name")]
-    crate_name: String,
-  },
-  Delete {
-    #[arg(value_name = "name")]
-    crate_name: String,
-  },
-  AddToCargo {
-    #[arg(value_name = "name")]
-    crate_name: String,
-  },
-  RemoveFromCargo {
-    #[arg(value_name = "name")]
-    crate_name: String,
-  },
-}
+pub struct Rust;
 
-pub fn handle_rust_command(command: RustCommands, github_user: &str) -> Result<()> {
-  match command {
-    RustCommands::Create { crate_name } => {
-      create_repo(&crate_name, "rust", github_user)?;
-      update_package_name(&crate_name)?;
-      add_to_cargo_toml(&crate_name, github_user)?;
-    }
-    RustCommands::Add { crate_name } => {
-      add_repo(&crate_name, github_user)?;
-      add_to_cargo_toml(&crate_name, github_user)?;
-    }
-    RustCommands::Remove { crate_name } => {
-      remove_from_cargo_toml(&crate_name, github_user)?;
-      fs::remove_dir_all(&crate_name)?;
-    }
-    RustCommands::Delete { crate_name } => {
-      remove_from_cargo_toml(&crate_name, github_user)?;
-      delete_repo(&crate_name, github_user)?;
-    }
-    RustCommands::AddToCargo { crate_name } => {
-      add_to_cargo_toml(&crate_name, github_user)?;
-    }
-    RustCommands::RemoveFromCargo { crate_name } => {
-      remove_from_cargo_toml(&crate_name, github_user)?;
-    }
+impl Package for Rust {
+  fn add_to_workspace(&self, repo_name: &str, github_user: &str) -> Result<()> {
+    add_to_cargo_toml(repo_name, github_user)
   }
-  Ok(())
+
+  fn remove_from_workspace(&self, repo_name: &str) -> Result<()> {
+    remove_from_cargo_toml(repo_name)
+  }
+
+  fn set_package_name(&self, package_name: &str) -> Result<()> {
+    set_crate_name(package_name)
+  }
+
+  fn is(&self, repo_name: &str) -> bool {
+    std::path::Path::new(&format!("{}/Cargo.toml", repo_name)).exists()
+  }
 }
 
-pub fn add_to_cargo_toml(crate_name: &str, github_user: &str) -> Result<()> {
+fn add_to_cargo_toml(crate_name: &str, github_user: &str) -> Result<()> {
   let crate_cargo_path = format!("{}/Cargo.toml", crate_name);
   if !std::path::Path::new(&crate_cargo_path).exists() {
     anyhow::bail!("Crate '{}' does not have a Cargo.toml file", crate_name);
   }
-  update_package_name(crate_name)?;
+  set_crate_name(crate_name)?;
+  info!(
+    "📦 Adding crate '{}' to workspace Cargo.toml...",
+    crate_name
+  );
   let content = fs::read_to_string("Cargo.toml")?;
-  let mut data: CargoToml = toml::from_str(&content)?;
+  let mut data: WorkspaceCargoToml = toml::from_str(&content)?;
   let crate_str = crate_name.to_string();
   if !data.workspace.members.contains(&crate_str) {
     data.workspace.members.push(crate_str);
@@ -80,32 +46,49 @@ pub fn add_to_cargo_toml(crate_name: &str, github_user: &str) -> Result<()> {
   let mut patch_entry = HashMap::new();
   patch_entry.insert(
     crate_name.to_string(),
-    PatchEntry {
+    Patch {
       path: crate_name.to_string(),
     },
   );
   data.patch.insert(patch_key, patch_entry);
   let new_content = toml::to_string(&data)?;
   fs::write("Cargo.toml", new_content)?;
+  info!("✅ Crate '{}' added to workspace.", crate_name);
   Ok(())
 }
 
-pub fn remove_from_cargo_toml(crate_name: &str, github_user: &str) -> Result<()> {
+fn remove_from_cargo_toml(crate_name: &str) -> Result<()> {
   let crate_cargo_path = format!("{}/Cargo.toml", crate_name);
   if !std::path::Path::new(&crate_cargo_path).exists() {
     anyhow::bail!("Crate '{}' does not have a Cargo.toml file", crate_name);
   }
+  info!(
+    "📦 Removing crate '{}' from workspace Cargo.toml...",
+    crate_name
+  );
   let content = fs::read_to_string("Cargo.toml")?;
-  let mut data: CargoToml = toml::from_str(&content)?;
+  let mut data: WorkspaceCargoToml = toml::from_str(&content)?;
   data.workspace.members.retain(|m| m != crate_name);
-  let patch_key = format!("https://github.com/{}/{}", github_user, crate_name);
-  data.patch.remove(&patch_key);
+  // Remove the crate from patch entries
+  let mut keys_to_remove = Vec::new();
+  for (patch_key, inner_map) in &mut data.patch {
+    if inner_map.contains_key(crate_name) {
+      inner_map.remove(crate_name);
+      if inner_map.is_empty() {
+        keys_to_remove.push(patch_key.clone());
+      }
+    }
+  }
+  for key in keys_to_remove {
+    data.patch.remove(&key);
+  }
   let new_content = toml::to_string(&data)?;
   fs::write("Cargo.toml", new_content)?;
+  info!("✅ Crate '{}' removed from workspace.", crate_name);
   Ok(())
 }
 
-pub fn update_package_name(crate_name: &str) -> Result<()> {
+fn set_crate_name(crate_name: &str) -> Result<()> {
   let path = format!("{}/Cargo.toml", crate_name);
   let content = fs::read_to_string(&path)?;
   let mut data: CrateCargoToml = toml::from_str(&content)?;
@@ -116,13 +99,13 @@ pub fn update_package_name(crate_name: &str) -> Result<()> {
 }
 
 #[derive(Deserialize, Serialize, Debug)]
-struct CargoToml {
+struct WorkspaceCargoToml {
   #[serde(default)]
   workspace: Workspace,
   #[serde(default)]
-  patch: HashMap<String, HashMap<String, PatchEntry>>,
+  patch: HashMap<String, HashMap<String, Patch>>,
   #[serde(flatten)]
-  extra: HashMap<String, Value>,
+  extra: HashMap<String, toml::Value>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Default)]
@@ -130,26 +113,24 @@ struct Workspace {
   #[serde(default)]
   members: Vec<String>,
   #[serde(flatten)]
-  extra: HashMap<String, Value>,
+  extra: HashMap<String, toml::Value>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
-struct PatchEntry {
+struct Patch {
   path: String,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
 struct CrateCargoToml {
-  package: Package,
+  package: CratePackage,
   #[serde(flatten)]
-  extra: HashMap<String, Value>,
+  extra: HashMap<String, toml::Value>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
-struct Package {
+struct CratePackage {
   name: String,
-  version: String,
-  edition: String,
   #[serde(flatten)]
-  extra: HashMap<String, Value>,
+  extra: HashMap<String, toml::Value>,
 }
