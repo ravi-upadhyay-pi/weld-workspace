@@ -7,12 +7,12 @@ pub fn create_repo(repo_name: &str, template: &str, github_user: &str) -> Result
     anyhow::bail!("Directory '{}' already exists.", repo_name);
   }
   let template_path = Path::new(template);
-  if !template_path.exists() {
-    anyhow::bail!("Template '{}' does not exist.", template);
+  if !template_path.is_dir() {
+    anyhow::bail!("Template '{}' is not a directory.", template);
   }
   let template_path_absolute = template_path.canonicalize()?;
   run_cmd!(
-    mkdir $repo_name; cd $repo_name; cp -r $template_path_absolute .;
+    mkdir $repo_name; cd $repo_name; cp -r $template_path_absolute/. .;
     git init -b main; git add .; git commit -m "Initial commit";
     gh repo create $github_user/$repo_name --private --source . --push;
     git remote set-head origin main

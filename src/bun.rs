@@ -53,7 +53,6 @@ fn add_to_package_json(package_name: &str) -> Result<()> {
   );
   let new_content = serde_json::to_string_pretty(&data)?;
   fs::write(PACKAGE_JSON, new_content)?;
-  info!("✅ Package '{}' added to workspace.", package_name);
   Ok(())
 }
 
@@ -75,7 +74,6 @@ fn remove_from_package_json(package_name: &str) -> Result<()> {
   data.overrides.remove(package_name);
   let new_content = serde_json::to_string_pretty(&data)?;
   fs::write(PACKAGE_JSON, new_content)?;
-  info!("✅ Package '{}' removed from workspace.", package_name);
   Ok(())
 }
 

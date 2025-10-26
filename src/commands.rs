@@ -4,8 +4,6 @@ use clap::Parser;
 #[command()]
 /// Workspace utilities for managing repositories and automatically
 /// updating package.json or Cargo.toml based on package type.
-/// The --user option or GITHUB_USER environment variable must be set
-/// for GitHub operations.
 pub enum Commands {
   /// Clone an existing repository and update workspace
   Add {
@@ -24,6 +22,9 @@ pub enum Commands {
     /// GitHub username (defaults to GITHUB_USER env var)
     #[arg(short, long)]
     user: Option<String>,
+    /// Skip confirmation prompt
+    #[arg(short, long)]
+    yes: bool,
   },
   /// Delete a repository and remove from workspace
   Delete {
@@ -32,6 +33,9 @@ pub enum Commands {
     /// GitHub username (defaults to GITHUB_USER env var)
     #[arg(short, long)]
     user: Option<String>,
+    /// Skip confirmation prompt
+    #[arg(short, long)]
+    yes: bool,
   },
   /// Rename a repository and update workspace
   Rename {
@@ -42,6 +46,9 @@ pub enum Commands {
     /// GitHub username (defaults to GITHUB_USER env var)
     #[arg(short, long)]
     user: Option<String>,
+    /// Skip confirmation prompt
+    #[arg(short, long)]
+    yes: bool,
   },
   /// Remove a repository from workspace (rm -rf only)
   Remove {

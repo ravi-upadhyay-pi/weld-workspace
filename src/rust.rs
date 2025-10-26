@@ -84,7 +84,6 @@ fn remove_from_cargo_toml(crate_name: &str) -> Result<()> {
   }
   let new_content = toml::to_string(&data)?;
   fs::write("Cargo.toml", new_content)?;
-  info!("✅ Crate '{}' removed from workspace.", crate_name);
   Ok(())
 }
 

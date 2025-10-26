@@ -1,8 +1,8 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use clap::Parser;
 use log::info;
 use std::env;
-use std::io::Write;
+use std::io::{self, Write};
 
 mod bun;
 mod commands;
@@ -26,67 +26,68 @@ async fn main() -> Result<()> {
 
 fn handle(command: Commands) -> Result<()> {
   match command {
-    Commands::Add { repo_name, user } => {
-      let user = user.unwrap_or_else(get_default_user);
-      handle_add(repo_name, user)
-    }
+    Commands::Add { repo_name, user } => handle_add(repo_name, get_user(user)?),
     Commands::Create {
       repo_name,
       template,
       user,
-    } => {
-      let user = user.unwrap_or_else(get_default_user);
-      handle_create(repo_name, template, user)
-    }
-    Commands::Delete { repo_name, user } => {
-      let user = user.unwrap_or_else(get_default_user);
-      handle_delete(repo_name, user)
-    }
+      yes,
+    } => handle_create(repo_name, template, get_user(user)?, yes),
+    Commands::Delete {
+      repo_name,
+      user,
+      yes,
+    } => handle_delete(repo_name, get_user(user)?, yes),
     Commands::Rename {
       old_name,
       new_name,
       user,
-    } => {
-      let user = user.unwrap_or_else(get_default_user);
-      handle_rename(old_name, new_name, user)
-    }
+      yes,
+    } => handle_rename(old_name, new_name, get_user(user)?, yes),
     Commands::Remove { repo_name } => handle_remove(repo_name),
   }
 }
 
-fn get_default_user() -> String {
-  env::var("GITHUB_USER").unwrap_or("rmnrp".into())
-}
-
 fn handle_add(repo_name: String, user: String) -> Result<()> {
-  info!(
-    "🔄 Cloning repository '{}' from user '{}'...",
-    repo_name, user
-  );
-  git::clone_repo(&repo_name, &user)?;
-  info!("✅ Repository '{}' cloned successfully.", repo_name);
-  let package = get_package_handler(&repo_name);
-  package.add_to_workspace(&repo_name, &user)?;
-  Ok(())
+   info!(
+     "🔄 Cloning repository '{}' from user '{}'...",
+     repo_name, user
+   );
+   git::clone_repo(&repo_name, &user)?;
+   let package = get_package_handler(&repo_name);
+   package.add_to_workspace(&repo_name, &user)?;
+   info!("✅ Success.");
+   Ok(())
 }
 
-fn handle_create(repo_name: String, template: String, user: String) -> Result<()> {
+fn handle_create(repo_name: String, template: String, user: String, yes: bool) -> Result<()> {
+  let message = format!(
+    "This will create a new repository '{}' from template '{}' for user '{}'",
+    repo_name, template, user
+  );
+  if !yes && !confirm_action(&message)? {
+    return Ok(());
+  }
   info!(
     "🏗️ Creating repository '{}' from template '{}' for user '{}'...",
     repo_name, template, user
   );
   git::create_repo(&repo_name, &template, &user)?;
-  info!(
-    "✅ Repository '{}' created and pushed to GitHub.",
-    repo_name
-  );
   let package = get_package_handler(&repo_name);
   package.set_package_name(&repo_name)?;
   package.add_to_workspace(&repo_name, &user)?;
+  info!("✅ Success.");
   Ok(())
 }
 
-fn handle_delete(repo_name: String, user: String) -> Result<()> {
+fn handle_delete(repo_name: String, user: String, yes: bool) -> Result<()> {
+  let message = format!(
+    "This will delete the repository '{}' and its remote for user '{}'",
+    repo_name, user
+  );
+  if !yes && !confirm_action(&message)? {
+    return Ok(());
+  }
   let package = get_package_handler(&repo_name);
   package.remove_from_workspace(&repo_name)?;
   info!(
