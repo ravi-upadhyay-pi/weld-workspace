@@ -53,7 +53,6 @@ fn add_to_cargo_toml(crate_name: &str, github_user: &str) -> Result<()> {
   data.patch.insert(patch_key, patch_entry);
   let new_content = toml::to_string(&data)?;
   fs::write("Cargo.toml", new_content)?;
-  info!("✅ Crate '{}' added to workspace.", crate_name);
   Ok(())
 }
 

@@ -55,4 +55,6 @@ pub enum Commands {
     #[arg()]
     repo_name: String,
   },
+  /// Show status of all git repos in workspace
+  Status,
 }

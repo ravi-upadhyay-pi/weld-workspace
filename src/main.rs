@@ -7,6 +7,7 @@ use std::io::{self, Write};
 mod bun;
 mod commands;
 mod git;
+mod github;
 mod package;
 mod rust;
 
@@ -44,7 +45,8 @@ fn handle(command: Commands) -> Result<()> {
       user,
       yes,
     } => handle_rename(old_name, new_name, get_user(user)?, yes),
-    Commands::Remove { repo_name } => handle_remove(repo_name),
+     Commands::Remove { repo_name } => handle_remove(repo_name),
+     Commands::Status => handle_status(),
   }
 }
 
@@ -53,7 +55,7 @@ fn handle_add(repo_name: String, user: String) -> Result<()> {
      "🔄 Cloning repository '{}' from user '{}'...",
      repo_name, user
    );
-   git::clone_repo(&repo_name, &user)?;
+    github::clone_repo(&repo_name, &user)?;
    let package = get_package_handler(&repo_name);
    package.add_to_workspace(&repo_name, &user)?;
    info!("✅ Success.");
@@ -72,7 +74,7 @@ fn handle_create(repo_name: String, template: String, user: String, yes: bool) -
     "🏗️ Creating repository '{}' from template '{}' for user '{}'...",
     repo_name, template, user
   );
-  git::create_repo(&repo_name, &template, &user)?;
+   github::create_repo(&repo_name, &template, &user)?;
   let package = get_package_handler(&repo_name);
   package.set_package_name(&repo_name)?;
   package.add_to_workspace(&repo_name, &user)?;
@@ -94,12 +96,19 @@ fn handle_delete(repo_name: String, user: String, yes: bool) -> Result<()> {
     "🗑️ Deleting repository '{}' and remote for user '{}'...",
     repo_name, user
   );
-  git::delete_repo(&repo_name, &user)?;
-  info!("✅ Repository '{}' deleted successfully.", repo_name);
+   github::delete_repo(&repo_name, &user)?;
+  info!("✅ Success.");
   Ok(())
 }
 
-fn handle_rename(old_name: String, new_name: String, user: String) -> Result<()> {
+fn handle_rename(old_name: String, new_name: String, user: String, yes: bool) -> Result<()> {
+  let message = format!(
+    "This will rename the repository from '{}' to '{}' for user '{}'",
+    old_name, new_name, user
+  );
+  if !yes && !confirm_action(&message)? {
+    return Ok(());
+  }
   let package = get_package_handler(&old_name);
   package.remove_from_workspace(&old_name)?;
   package.add_to_workspace(&new_name, &user)?;
@@ -107,14 +116,38 @@ fn handle_rename(old_name: String, new_name: String, user: String) -> Result<()>
     "🔄 Renaming repository from '{}' to '{}'...",
     old_name, new_name
   );
-  git::rename_repo(&old_name, &new_name)?;
-  info!("✅ Repository renamed to '{}'.", new_name);
+   github::rename_repo(&old_name, &new_name)?;
+  info!("✅ Success.");
   Ok(())
 }
 
 fn handle_remove(repo_name: String) -> Result<()> {
-  info!("🗑️ Removing repository '{}' locally...", repo_name);
-  git::remove_repo(&repo_name)?;
-  info!("✅ Repository '{}' removed successfully.", repo_name);
-  Ok(())
+    info!("🗑️ Removing repository '{}' locally...", repo_name);
+    github::remove_repo(&repo_name)?;
+    info!("✅ Success.");
+    Ok(())
+}
+
+fn handle_status() -> Result<()> {
+    git::status()?;
+    Ok(())
+}
+
+fn confirm_action(message: &str) -> Result<bool> {
+  print!("{} Continue? (Y/n): ", message);
+  io::stdout().flush()?;
+  let mut input = String::new();
+  io::stdin().read_line(&mut input)?;
+  let input = input.trim();
+  Ok(input.is_empty() || input.eq_ignore_ascii_case("y"))
+}
+
+fn get_user(user: Option<String>) -> Result<String> {
+  if let Some(u) = user {
+    Ok(u)
+  } else {
+    env::var("GITHUB_USER").map_err(|_| {
+      anyhow!("User must be set via --user option or GITHUB_USER environment variable")
+    })
+  }
 }
