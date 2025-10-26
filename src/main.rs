@@ -2,7 +2,11 @@ use anyhow::{anyhow, Result};
 use clap::Parser;
 use log::info;
 use std::env;
+use std::fs;
 use std::io::{self, Write};
+use std::path::Path;
+use xshell::cmd;
+use xshell::Shell;
 
 mod bun;
 mod commands;
@@ -63,21 +67,32 @@ fn handle_add(repo_name: String, user: String) -> Result<()> {
 }
 
 fn handle_create(repo_name: String, template: String, user: String, yes: bool) -> Result<()> {
-  let message = format!(
+  let confirmation_message = format!(
     "This will create a new repository '{}' from template '{}' for user '{}'",
     repo_name, template, user
   );
-  if !yes && !confirm_action(&message)? {
+  if !yes && !confirm_action(&confirmation_message)? {
     return Ok(());
   }
   info!(
     "🏗️ Creating repository '{}' from template '{}' for user '{}'...",
     repo_name, template, user
   );
-  github::create_repo(&repo_name, &template, &user)?;
+  if Path::new(&repo_name).exists() {
+    anyhow::bail!("Directory '{}' already exists.", repo_name);
+  }
+  let template_path = Path::new(&template);
+  if !template_path.is_dir() {
+    anyhow::bail!("Template '{}' is not a directory.", template);
+  }
+  let template_path_absolute = template_path.canonicalize()?;
+  fs::create_dir(&repo_name)?;
+  let sh = Shell::new()?;
+  cmd!(sh, "cp -r {template_path_absolute}/. {repo_name}/").run()?;
   let package = get_package_handler(&repo_name);
   package.set_package_name(&repo_name)?;
   package.add_to_workspace(&repo_name, &user)?;
+  github::create_repo(&repo_name, &user)?;
   info!("✅ Success.");
   Ok(())
 }
@@ -123,7 +138,7 @@ fn handle_rename(old_name: String, new_name: String, user: String, yes: bool) ->
 
 fn handle_remove(repo_name: String) -> Result<()> {
   info!("🗑️ Removing repository '{}' locally...", repo_name);
-  github::remove_repo(&repo_name)?;
+  fs::remove_dir_all(repo_name)?;
   info!("✅ Success.");
   Ok(())
 }
