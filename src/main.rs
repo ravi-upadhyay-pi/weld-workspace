@@ -45,21 +45,21 @@ fn handle(command: Commands) -> Result<()> {
       user,
       yes,
     } => handle_rename(old_name, new_name, get_user(user)?, yes),
-     Commands::Remove { repo_name } => handle_remove(repo_name),
-      Commands::Status { remote } => handle_status(&remote),
+    Commands::Remove { repo_name } => handle_remove(repo_name),
+    Commands::Status { remote } => handle_status(&remote),
   }
 }
 
 fn handle_add(repo_name: String, user: String) -> Result<()> {
-   info!(
-     "🔄 Cloning repository '{}' from user '{}'...",
-     repo_name, user
-   );
-    github::clone_repo(&repo_name, &user)?;
-   let package = get_package_handler(&repo_name);
-   package.add_to_workspace(&repo_name, &user)?;
-   info!("✅ Success.");
-   Ok(())
+  info!(
+    "🔄 Cloning repository '{}' from user '{}'...",
+    repo_name, user
+  );
+  github::clone_repo(&repo_name, &user)?;
+  let package = get_package_handler(&repo_name);
+  package.add_to_workspace(&repo_name, &user)?;
+  info!("✅ Success.");
+  Ok(())
 }
 
 fn handle_create(repo_name: String, template: String, user: String, yes: bool) -> Result<()> {
@@ -74,7 +74,7 @@ fn handle_create(repo_name: String, template: String, user: String, yes: bool) -
     "🏗️ Creating repository '{}' from template '{}' for user '{}'...",
     repo_name, template, user
   );
-   github::create_repo(&repo_name, &template, &user)?;
+  github::create_repo(&repo_name, &template, &user)?;
   let package = get_package_handler(&repo_name);
   package.set_package_name(&repo_name)?;
   package.add_to_workspace(&repo_name, &user)?;
@@ -96,7 +96,7 @@ fn handle_delete(repo_name: String, user: String, yes: bool) -> Result<()> {
     "🗑️ Deleting repository '{}' and remote for user '{}'...",
     repo_name, user
   );
-   github::delete_repo(&repo_name, &user)?;
+  github::delete_repo(&repo_name, &user)?;
   info!("✅ Success.");
   Ok(())
 }
@@ -116,21 +116,21 @@ fn handle_rename(old_name: String, new_name: String, user: String, yes: bool) ->
     "🔄 Renaming repository from '{}' to '{}'...",
     old_name, new_name
   );
-   github::rename_repo(&old_name, &new_name)?;
+  github::rename_repo(&old_name, &new_name)?;
   info!("✅ Success.");
   Ok(())
 }
 
 fn handle_remove(repo_name: String) -> Result<()> {
-    info!("🗑️ Removing repository '{}' locally...", repo_name);
-    github::remove_repo(&repo_name)?;
-    info!("✅ Success.");
-    Ok(())
+  info!("🗑️ Removing repository '{}' locally...", repo_name);
+  github::remove_repo(&repo_name)?;
+  info!("✅ Success.");
+  Ok(())
 }
 
 fn handle_status(remote: &str) -> Result<()> {
-    git::status(remote)?;
-    Ok(())
+  git::status(remote)?;
+  Ok(())
 }
 
 fn confirm_action(message: &str) -> Result<bool> {
