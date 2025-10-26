@@ -46,7 +46,7 @@ fn handle(command: Commands) -> Result<()> {
       yes,
     } => handle_rename(old_name, new_name, get_user(user)?, yes),
      Commands::Remove { repo_name } => handle_remove(repo_name),
-     Commands::Status => handle_status(),
+      Commands::Status { remote } => handle_status(&remote),
   }
 }
 
@@ -128,8 +128,8 @@ fn handle_remove(repo_name: String) -> Result<()> {
     Ok(())
 }
 
-fn handle_status() -> Result<()> {
-    git::status()?;
+fn handle_status(remote: &str) -> Result<()> {
+    git::status(remote)?;
     Ok(())
 }
 

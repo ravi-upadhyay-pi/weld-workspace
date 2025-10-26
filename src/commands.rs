@@ -56,5 +56,9 @@ pub enum Commands {
     repo_name: String,
   },
   /// Show status of all git repos in workspace
-  Status,
+  Status {
+    /// Remote name (default: origin)
+    #[arg(short, long, default_value = "origin")]
+    remote: String,
+  },
 }

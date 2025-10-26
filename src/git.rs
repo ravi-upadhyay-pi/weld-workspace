@@ -1,12 +1,33 @@
 use anyhow::Result;
-use colored::Colorize;
 use git2::{BranchType, Repository, StatusOptions};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-#[derive(Serialize, Deserialize, Debug)]
+const LINE_SEPARATOR: &str = "-----------------------------------------------";
+const UNCOMMITTED_SECTION_SYMBOL: &str = "🚨";
+const OUT_OF_SYNC_SECTION_SYMBOL: &str = "⚠️";
+const CLEAN_SECTION_SYMBOL: &str = "✅";
+const REPO_SYMBOL: &str = "📁";
+const EMOJI_AHEAD: &str = "⬆️";
+const EMOJI_BEHIND: &str = "⬇️";
+const EMOJI_DIVERGED: &str = "🔄";
+const EMOJI_NO_REMOTE: &str = "❓";
+const GITBUTLER_PREFIX: &str = "gitbutler/";
+
+fn is_gitbutler_branch(branch: &str) -> bool {
+  branch.starts_with(GITBUTLER_PREFIX)
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct RepoStatus {
+  pub name: String,
+  pub branch_state: HashMap<String, PushState>,
+  pub uncommitted_count: usize,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum PushState {
   UpToDate,
   Ahead,
@@ -15,11 +36,38 @@ pub enum PushState {
   NoRemote,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-pub struct RepoStatus {
-  pub name: String,
-  pub branch_state: HashMap<String, PushState>,
-  pub uncommitted_changes: bool,
+pub fn status(remote: &str) -> Result<()> {
+  let repos = find_git_repos(".")?;
+  let statuses: Vec<_> = repos
+    .into_iter()
+    .map(|repo_path| get_repo_status(&repo_path, remote))
+    .collect::<Result<_>>()?;
+  let statuses = statuses;
+  let mut uncommitted_changes: Vec<&RepoStatus> = Vec::new();
+  let mut branch_out_of_sync: Vec<&RepoStatus> = Vec::new();
+  let mut clean: Vec<&RepoStatus> = Vec::new();
+  for status in &statuses {
+    let has_uncommitted_changes = status.uncommitted_count > 0;
+    let has_branch_out_of_sync = has_out_of_sync_branch(status);
+    let is_clean = !has_uncommitted_changes && !has_branch_out_of_sync;
+    if has_uncommitted_changes {
+      uncommitted_changes.push(status);
+    }
+    if has_branch_out_of_sync {
+      branch_out_of_sync.push(status);
+    }
+    if is_clean {
+      clean.push(status);
+    }
+  }
+  print_uncommitted_changes(&uncommitted_changes);
+  print_branch_out_of_sync(&branch_out_of_sync);
+  print_clean(&clean);
+  println!(
+    "Legend: {} ahead, {} behind, {} diverged, {} no-remote",
+    EMOJI_AHEAD, EMOJI_BEHIND, EMOJI_DIVERGED, EMOJI_NO_REMOTE
+  );
+  Ok(())
 }
 
 fn find_git_repos(dir: &str) -> Result<Vec<std::path::PathBuf>> {
@@ -38,20 +86,23 @@ fn find_git_repos(dir: &str) -> Result<Vec<std::path::PathBuf>> {
   Ok(repos)
 }
 
-fn check_repo_status(repo_path: &Path) -> Result<RepoStatus> {
+fn get_repo_status(repo_path: &Path, remote: &str) -> Result<RepoStatus> {
   let repo = Repository::open(repo_path)?;
   let mut branch_state = HashMap::new();
   let branches = repo.branches(Some(BranchType::Local))?;
   for branch_result in branches {
     let (branch, _) = branch_result?;
     let branch_name = branch.name()?.unwrap_or("unknown");
-    let push_state = get_branch_push_state(&repo, branch_name)?;
+    if is_gitbutler_branch(branch_name) {
+      continue;
+    }
+    let push_state = get_branch_status(&repo, branch_name, remote)?;
     branch_state.insert(branch_name.to_string(), push_state);
   }
   let mut status_opts = StatusOptions::new();
   status_opts.include_untracked(true);
   let statuses = repo.statuses(Some(&mut status_opts))?;
-  let uncommitted_changes = !statuses.is_empty();
+  let uncommitted_count = statuses.len();
   let name = repo_path
     .file_name()
     .map(|n| n.to_string_lossy().to_string())
@@ -59,138 +110,117 @@ fn check_repo_status(repo_path: &Path) -> Result<RepoStatus> {
   Ok(RepoStatus {
     name,
     branch_state,
-    uncommitted_changes,
+    uncommitted_count,
   })
 }
 
-fn get_branch_push_state(repo: &Repository, branch_name: &str) -> Result<PushState> {
+fn get_branch_status(repo: &Repository, branch_name: &str, remote: &str) -> Result<PushState> {
   let local_branch = repo.find_branch(branch_name, BranchType::Local)?;
   let local_commit = local_branch.get().peel_to_commit()?;
-  let remote_name = format!("origin/{}", branch_name);
-  match repo.find_branch(&remote_name, BranchType::Remote) {
-    Ok(remote_branch) => {
-      let remote_commit = remote_branch.get().peel_to_commit()?;
-      let local_oid = local_commit.id();
-      let remote_oid = remote_commit.id();
-
-      if local_oid == remote_oid {
-        Ok(PushState::UpToDate)
-      } else {
-        let (ahead, behind) = repo.graph_ahead_behind(local_oid, remote_oid)?;
-        if ahead > 0 && behind > 0 {
-          Ok(PushState::Diverged)
-        } else if ahead > 0 {
-          Ok(PushState::Ahead)
-        } else if behind > 0 {
-          Ok(PushState::Behind)
-        } else {
-          Ok(PushState::UpToDate)
-        }
-      }
-    }
-    Err(_) => Ok(PushState::NoRemote),
+  let remote_name = format!("{}/{}", remote, branch_name);
+  let remote_branch_result = repo.find_branch(&remote_name, BranchType::Remote);
+  let remote_branch = if let Ok(remote_branch) = remote_branch_result {
+    remote_branch
+  } else {
+    return Ok(PushState::NoRemote);
+  };
+  let remote_commit = remote_branch.get().peel_to_commit()?;
+  let local_oid = local_commit.id();
+  let remote_oid = remote_commit.id();
+  if local_oid == remote_oid {
+    return Ok(PushState::UpToDate);
   }
+  let (ahead, behind) = repo.graph_ahead_behind(local_oid, remote_oid)?;
+  let state = if ahead > 0 && behind > 0 {
+    PushState::Diverged
+  } else if ahead > 0 {
+    PushState::Ahead
+  } else if behind > 0 {
+    PushState::Behind
+  } else {
+    PushState::UpToDate
+  };
+  Ok(state)
 }
 
-pub fn status() -> Result<()> {
-  let repos = find_git_repos(".")?;
-  let mut statuses = Vec::new();
-  for repo_path in repos {
-    let repo_name = repo_path
-      .file_name()
-      .map(|n| n.to_string_lossy().to_string())
-      .unwrap_or_else(|| repo_path.to_string_lossy().to_string());
-    match check_repo_status(&repo_path) {
-      Ok(status) => statuses.push(status),
-      Err(e) => eprintln!("Error checking {}: {}", repo_name, e),
+fn has_out_of_sync_branch(status: &RepoStatus) -> bool {
+  for (_, state) in &status.branch_state {
+    if !matches!(state, PushState::UpToDate) {
+      return true;
     }
   }
-  for status in statuses {
-    let uncommited_changes_marker = if status.uncommitted_changes {
-      format!("{}", uncommitted_symbol())
-    } else {
-      " ".to_string()
-    };
-    let all_branches_synced = status
-      .branch_state
-      .iter()
-      .filter(|(branch, _)| !branch.starts_with("gitbutler/"))
-      .all(|(_, state)| matches!(state, PushState::UpToDate));
-    let repo_sync_symbol = if all_branches_synced {
-      format!("{}", repo_synced_symbol())
-    } else {
-      format!("{}", repo_unsynced_symbol())
-    };
-    let repo_name = truncate_repo_name(&status.name, 20);
-    let branch_info = format_branches_inline(&status.branch_state);
+  false
+}
+
+fn print_uncommitted_changes(repos: &[&RepoStatus]) {
+  if repos.is_empty() {
+    return;
+  }
+  println!(
+    "{} Action Required: Uncommitted Changes ({})",
+    UNCOMMITTED_SECTION_SYMBOL,
+    repos.len()
+  );
+  println!("{}", LINE_SEPARATOR);
+  for status in repos {
     println!(
-      "{} {} {}: {}",
-      repo_sync_symbol, uncommited_changes_marker, repo_name, branch_info
+      " {} {} ({} files)",
+      REPO_SYMBOL, status.name, status.uncommitted_count
     );
   }
-  Ok(())
+  println!();
 }
 
-fn truncate_repo_name(name: &str, max_len: usize) -> String {
-  if name.len() <= max_len {
-    format!("{:<width$}", name, width = max_len)
-  } else {
-    let start_len = (max_len - 3) / 2;
-    let end_len = max_len - 3 - start_len;
-    format!("{}...{}", &name[..start_len], &name[name.len() - end_len..])
+fn print_branch_out_of_sync(repos: &[&RepoStatus]) {
+  if repos.is_empty() {
+    return;
   }
+  println!(
+    "{} Branch out of sync ({})",
+    OUT_OF_SYNC_SECTION_SYMBOL,
+    repos.len()
+  );
+  println!("{}", LINE_SEPARATOR);
+  for status in repos {
+    let branch_indicators = format_branch_indicators(&status.branch_state);
+    println!(" {} {}    {}", REPO_SYMBOL, status.name, branch_indicators);
+  }
+  println!();
 }
 
-fn format_branches_inline(branch_state: &HashMap<String, PushState>) -> String {
-  let mut branches: Vec<_> = branch_state
-    .iter()
-    .filter(|(branch, _)| !branch.starts_with("gitbutler/"))
-    .collect();
+fn print_clean(repos: &[&RepoStatus]) {
+  if repos.is_empty() {
+    return;
+  }
+  println!(
+    "{} Clean & Up-to-Date ({})",
+    CLEAN_SECTION_SYMBOL,
+    repos.len()
+  );
+  println!("{}", LINE_SEPARATOR);
+  for status in repos {
+    println!(" {} {}", REPO_SYMBOL, status.name);
+  }
+  println!();
+}
+
+fn format_branch_indicators(branch_state: &HashMap<String, PushState>) -> String {
+  let mut indicators = Vec::new();
+  let mut branches: Vec<_> = branch_state.iter().collect();
   branches.sort_by_key(|(name, _)| *name);
-  branches
-    .iter()
-    .map(|(branch, state)| {
-      let symbol = match state {
-        PushState::UpToDate => format!("{}", sync_symbol()),
-        PushState::Ahead => format!("{}", ahead_symbol()),
-        PushState::Behind => format!("{}", behind_symbol()),
-        PushState::Diverged => format!("{}", diverged_symbol()),
-        PushState::NoRemote => format!("{}", no_remote_symbol()),
-      };
-      format!("{} {}", symbol, branch)
-    })
-    .collect::<Vec<_>>()
-    .join(", ")
-}
-
-fn sync_symbol() -> colored::ColoredString {
-  "✓".green()
-}
-
-fn ahead_symbol() -> colored::ColoredString {
-  "↑".red()
-}
-
-fn behind_symbol() -> colored::ColoredString {
-  "↓".red()
-}
-
-fn diverged_symbol() -> colored::ColoredString {
-  "↗".red()
-}
-
-fn no_remote_symbol() -> colored::ColoredString {
-  "◦".dimmed()
-}
-
-fn repo_synced_symbol() -> colored::ColoredString {
-  "✓".green()
-}
-
-fn repo_unsynced_symbol() -> colored::ColoredString {
-  "✗".red()
-}
-
-fn uncommitted_symbol() -> colored::ColoredString {
-  "★".yellow()
+  for (branch, state) in branches {
+    let indicator = match state {
+      PushState::UpToDate => continue, // Skip up-to-date branches
+      PushState::Ahead => EMOJI_AHEAD,
+      PushState::Behind => EMOJI_BEHIND,
+      PushState::Diverged => EMOJI_DIVERGED,
+      PushState::NoRemote => EMOJI_NO_REMOTE,
+    };
+    indicators.push(format!("{} {}", indicator, branch));
+  }
+  if indicators.is_empty() {
+    String::new()
+  } else {
+    format!("({})", indicators.join(", "))
+  }
 }
