@@ -1,7 +1,7 @@
 use anyhow::Result;
 use log::info;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 
@@ -47,10 +47,6 @@ fn add_to_package_json(package_name: &str) -> Result<()> {
   if !data.workspaces.contains(&pkg_str) {
     data.workspaces.push(pkg_str);
   }
-  data.overrides.insert(
-    package_name.to_string(),
-    json!(format!("./{}", package_name)),
-  );
   let new_content = serde_json::to_string_pretty(&data)?;
   fs::write(PACKAGE_JSON, new_content)?;
   Ok(())
@@ -71,7 +67,6 @@ fn remove_from_package_json(package_name: &str) -> Result<()> {
   let content = fs::read_to_string(PACKAGE_JSON)?;
   let mut data: WorkspacePackageJson = serde_json::from_str(&content)?;
   data.workspaces.retain(|w| w != package_name);
-  data.overrides.remove(package_name);
   let new_content = serde_json::to_string_pretty(&data)?;
   fs::write(PACKAGE_JSON, new_content)?;
   Ok(())
@@ -91,8 +86,6 @@ fn set_package_json_name(package_name: &str) -> Result<()> {
 struct WorkspacePackageJson {
   #[serde(default)]
   workspaces: Vec<String>,
-  #[serde(default)]
-  overrides: HashMap<String, Value>,
   #[serde(flatten)]
   extra: HashMap<String, Value>,
 }

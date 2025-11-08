@@ -8,10 +8,10 @@ use std::path::Path;
 use xshell::cmd;
 use xshell::Shell;
 
-mod bun;
 mod commands;
 mod git;
 mod github;
+mod npm;
 mod package;
 mod rust;
 

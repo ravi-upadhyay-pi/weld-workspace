@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use crate::bun::Bun;
+use crate::npm::Bun;
 use crate::rust::Rust;
 
 pub trait Package {
