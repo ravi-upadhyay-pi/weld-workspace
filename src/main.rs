@@ -129,12 +129,12 @@ fn handle_rename(old_name: String, new_name: String, user: String, yes: bool) ->
   }
   let package = get_package_handler(&old_name);
   package.remove_from_workspace(&old_name)?;
-  package.add_to_workspace(&new_name, &user)?;
   info!(
     "🔄 Renaming repository from '{}' to '{}'...",
     old_name, new_name
   );
   github::rename_repo(&old_name, &new_name)?;
+  package.add_to_workspace(&new_name, &user)?;
   info!("✅ Success.");
   Ok(())
 }
