@@ -2,7 +2,6 @@ use anyhow::Result;
 use git2::{BranchType, Repository, StatusOptions};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 
 const LINE_SEPARATOR: &str = "-----------------------------------------------";
@@ -14,11 +13,6 @@ const EMOJI_AHEAD: &str = "⬆️";
 const EMOJI_BEHIND: &str = "⬇️";
 const EMOJI_DIVERGED: &str = "🔄";
 const EMOJI_NO_REMOTE: &str = "❓";
-const GITBUTLER_PREFIX: &str = "gitbutler/";
-
-fn is_gitbutler_branch(branch: &str) -> bool {
-  branch.starts_with(GITBUTLER_PREFIX)
-}
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct RepoStatus {
@@ -72,18 +66,19 @@ pub fn status(remote: &str) -> Result<()> {
 
 pub fn find_git_repos(dir: &str) -> Result<Vec<std::path::PathBuf>> {
   let mut repos = Vec::new();
-  let current_dir = Path::new(dir);
-  if current_dir.join(".git").is_dir() {
-    repos.push(current_dir.to_path_buf());
-  }
-  for entry in fs::read_dir(dir)? {
-    let entry = entry?;
-    let path = entry.path();
-    if path.is_dir() && path.join(".git").is_dir() {
-      repos.push(path);
-    }
+  let root_path = Path::new(dir).canonicalize()?;
+  repos.push(root_path.clone());
+  let repo = Repository::open(&root_path)?;
+  let submodules = repo.submodules()?;
+  for submodule in submodules {
+    let full_path = repo.workdir().unwrap().join(submodule.path());
+    repos.push(full_path);
   }
   Ok(repos)
+}
+
+pub fn is_in_git_repo() -> bool {
+  Repository::discover(".").is_ok()
 }
 
 fn get_repo_status(repo_path: &Path, remote: &str) -> Result<RepoStatus> {
@@ -93,9 +88,6 @@ fn get_repo_status(repo_path: &Path, remote: &str) -> Result<RepoStatus> {
   for branch_result in branches {
     let (branch, _) = branch_result?;
     let branch_name = branch.name()?.unwrap_or("unknown");
-    if is_gitbutler_branch(branch_name) {
-      continue;
-    }
     let push_state = get_branch_status(&repo, branch_name, remote)?;
     branch_state.insert(branch_name.to_string(), push_state);
   }
@@ -223,4 +215,15 @@ fn format_branch_indicators(branch_state: &HashMap<String, PushState>) -> String
   } else {
     format!("({})", indicators.join(", "))
   }
+}
+
+pub fn get_submodule_name(path: &str) -> Result<String> {
+  let repo = Repository::open(".")?;
+  let submodules = repo.submodules()?;
+  for submodule in submodules {
+    if submodule.path().to_string_lossy() == path {
+      return Ok(submodule.name().unwrap().to_string());
+    }
+  }
+  Err(anyhow::anyhow!("Submodule not found for path: {}", path))
 }

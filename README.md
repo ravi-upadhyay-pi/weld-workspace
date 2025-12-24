@@ -23,23 +23,14 @@ Options:
 
 ## Package overrides
 
-When wsu adds (or removes a package) from workspace, it will detect the package type and try to
-handle the pacakge overrides in relevant workspace files (like Cargo.toml or package.json). The
-overrides will ensure that all packages in workspace used locally added packages instead of remote
-ones.
+When wsu adds (or removes a package) from workspace, it will detect the package type and try to handle the pacakge overrides in relevant workspace files (like Cargo.toml or package.json). The overrides will ensure that all packages in workspace used locally added packages instead of remote ones.
 
 ### bun caveat
 
-For nodejs, we can run `npm install` from workspace root directory. This ensures that local
-packages get symlinked in workspace's node_modules and all packages use the workspace root's
-node_modules.
+For nodejs, we can run `npm install` from workspace root directory. This ensures that local packages get symlinked in workspace's node_modules and all packages use the workspace root's node_modules.
 
-With `bun` there is an issue. Even if you run `bun install` from workspace root directory, it will initialize all the package's `node_modules` directory too. The issue is that the package's `node_modules` directory does not symlink to local packages, and instead use the remote ones from
-the package's dependency configuration.
+With `bun` there is an issue. Even if you run `bun install` from workspace root directory, it will initialize all the package's `node_modules` directory too. The issue is that the package's `node_modules` directory does not symlink to local packages, and instead use the remote ones from the package's dependency configuration.
 
-`bun` expects the overrides to be defined in each package's json file to use the local package
-using `workspace:*'` package version. But this is too cumbersome as it will require updaing
-all packages. Even if we do that, the bigger issue is that before pushing the changes (merging)
-we have to revert the dependency back to the original version.
+`bun` expects the overrides to be defined in each package's json file to use the local package using `workspace:*'` package version. But this is too cumbersome as it will require updaing all packages. Even if we do that, the bigger issue is that before pushing the changes (merging) we have to revert the dependency back to the original version.
 
 Ideally we should just edit workspace root's file to make the local package overrides.

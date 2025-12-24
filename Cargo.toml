@@ -1,11 +1,7 @@
-[[bin]]
-name = "wsu"
-path = "src/main.rs"
+[workspace]
+members = []
 
-[package]
-edition = "2021"
-name = "workspace-utils"
-version = "0.1.0"
+[patch]
 
 [dependencies]
 anyhow = "1.0"
@@ -29,3 +25,12 @@ version = "1.0"
 [dependencies.tokio]
 features = ["full"]
 version = "1.0"
+
+[[bin]]
+name = "wsu"
+path = "src/main.rs"
+
+[package]
+edition = "2021"
+name = "workspace-utils"
+version = "0.1.0"

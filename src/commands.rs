@@ -57,13 +57,15 @@ pub enum Commands {
   },
   /// Show status of all git repos in workspace
   Status {
-    /// Remote name (default: origin)
     #[arg(short, long, default_value = "origin")]
     remote: String,
   },
-  /// Run a command in all repositories in the workspace
-  All {
+  /// Initialize a new workspace
+  Init {
     #[arg()]
-    command: String,
+    name: String,
+    /// GitHub username (defaults to GITHUB_USER env var)
+    #[arg(short, long)]
+    user: Option<String>,
   },
 }
