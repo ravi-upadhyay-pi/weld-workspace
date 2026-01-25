@@ -115,7 +115,7 @@ fn handle_create(repo_name: String, template: String, user: String, yes: bool) -
   info!("🔗 Adding as submodule...");
   cmd!(ws_sh, "git submodule add ./{repo_name} {repo_name}").run()?;
   info!("🔧 Updating submodule remote URL...");
-  let remote_url = format!("git@github.com:{}/{}.git", user, repo_name);
+  let remote_url = format!("https://github.com/{}/{}", user, repo_name);
   cmd!(
     ws_sh,
     "git config -f .gitmodules submodule.{repo_name}.url {remote_url}"
@@ -197,7 +197,7 @@ fn handle_rename(old_name: String, new_name: String, user: String, yes: bool) ->
   info!("☁️ Renaming remote repository...");
   github::rename_repo(&new_name)?;
   info!("🔧 Updating submodule remote URL...");
-  let new_remote_url = format!("git@github.com:{}/{}.git", user, new_name);
+  let new_remote_url = format!("https://github.com/{}/{}", user, new_name);
   cmd!(sh, "git submodule set-url {new_name} {new_remote_url}").run()?;
   package.add_to_workspace(&new_name, &user)?;
   info!("✅ Success.");
