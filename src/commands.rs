@@ -9,9 +9,9 @@ pub enum Commands {
   Add {
     #[arg()]
     repo_name: String,
-    /// GitHub username (defaults to GITHUB_USER env var)
+    /// GitHub username
     #[arg(short, long)]
-    user: Option<String>,
+    user: String,
   },
   /// Create a new repository from template path and update workspace
   Create {
@@ -19,9 +19,9 @@ pub enum Commands {
     repo_name: String,
     #[arg()]
     template: String,
-    /// GitHub username (defaults to GITHUB_USER env var)
+    /// GitHub username
     #[arg(short, long)]
-    user: Option<String>,
+    user: String,
     /// Skip confirmation prompt
     #[arg(short, long)]
     yes: bool,
@@ -30,9 +30,9 @@ pub enum Commands {
   Delete {
     #[arg()]
     repo_name: String,
-    /// GitHub username (defaults to GITHUB_USER env var)
+    /// GitHub username
     #[arg(short, long)]
-    user: Option<String>,
+    user: String,
     /// Skip confirmation prompt
     #[arg(short, long)]
     yes: bool,
@@ -43,9 +43,9 @@ pub enum Commands {
     old_name: String,
     #[arg()]
     new_name: String,
-    /// GitHub username (defaults to GITHUB_USER env var)
+    /// GitHub username
     #[arg(short, long)]
-    user: Option<String>,
+    user: String,
     /// Skip confirmation prompt
     #[arg(short, long)]
     yes: bool,
@@ -64,8 +64,8 @@ pub enum Commands {
   Init {
     #[arg()]
     name: String,
-    /// GitHub username (defaults to GITHUB_USER env var)
+    /// GitHub username
     #[arg(short, long)]
-    user: Option<String>,
+    user: String,
   },
 }

@@ -1,7 +1,6 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use clap::Parser;
 use log::info;
-use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -32,27 +31,27 @@ async fn main() -> Result<()> {
 
 fn handle(command: Commands) -> Result<()> {
   match command {
-    Commands::Add { repo_name, user } => handle_add(repo_name, get_user(user)?),
+    Commands::Add { repo_name, user } => handle_add(repo_name, user),
     Commands::Create {
       repo_name,
       template,
       user,
       yes,
-    } => handle_create(repo_name, template, get_user(user)?, yes),
+    } => handle_create(repo_name, template, user, yes),
     Commands::Delete {
       repo_name,
       user,
       yes,
-    } => handle_delete(repo_name, get_user(user)?, yes),
+    } => handle_delete(repo_name, user, yes),
     Commands::Rename {
       old_name,
       new_name,
       user,
       yes,
-    } => handle_rename(old_name, new_name, get_user(user)?, yes),
+    } => handle_rename(old_name, new_name, user, yes),
     Commands::Remove { repo_name } => handle_remove(repo_name),
     Commands::Status { remote } => handle_status(&remote),
-    Commands::Init { name, user } => handle_init(name, get_user(user)?),
+    Commands::Init { name, user } => handle_init(name, user),
   }
 }
 
@@ -72,14 +71,19 @@ fn handle_add(repo_name: String, user: String) -> Result<()> {
 }
 
 fn handle_create(repo_name: String, template: String, user: String, yes: bool) -> Result<()> {
-  anyhow::ensure!(
-    is_in_git_repo(),
-    "This command must be run inside a git repository (workspace)."
-  );
-  let confirmation_message = format!(
-    "This will create a new repository '{}' from template '{}' for user '{}'",
-    repo_name, template, user
-  );
+  let is_workspace = is_in_git_repo();
+  let confirmation_message = if is_workspace {
+    format!(
+      "This will create a new repository '{}' from template '{}' for user '{}' as a submodule.",
+      repo_name, template, user
+    )
+  } else {
+    format!(
+      "This will create a new standalone repository '{}' from template '{}' for user '{}'.",
+      repo_name, template, user
+    )
+  };
+
   if !yes && !confirm_action(&confirmation_message)? {
     return Ok(());
   }
@@ -112,17 +116,21 @@ fn handle_create(repo_name: String, template: String, user: String, yes: bool) -
     "gh repo create {user}/{repo_name} --private --source . --push"
   )
   .run()?;
-  info!("🔗 Adding as submodule...");
-  cmd!(ws_sh, "git submodule add ./{repo_name} {repo_name}").run()?;
-  info!("🔧 Updating submodule remote URL...");
-  let remote_url = format!("https://github.com/{}/{}", user, repo_name);
-  cmd!(
-    ws_sh,
-    "git config -f .gitmodules submodule.{repo_name}.url {remote_url}"
-  )
-  .run()?;
-  cmd!(ws_sh, "git submodule sync").run()?;
-  package.add_to_workspace(&repo_name, &user)?;
+
+  if is_workspace {
+    info!("🔗 Adding as submodule...");
+    cmd!(ws_sh, "git submodule add ./{repo_name} {repo_name}").run()?;
+    info!("🔧 Updating submodule remote URL...");
+    let remote_url = format!("https://github.com/{}/{}", user, repo_name);
+    cmd!(
+      ws_sh,
+      "git config -f .gitmodules submodule.{repo_name}.url {remote_url}"
+    )
+    .run()?;
+    cmd!(ws_sh, "git submodule sync").run()?;
+    package.add_to_workspace(&repo_name, &user)?;
+  }
+
   info!("✅ Success.");
   Ok(())
 }
@@ -266,14 +274,4 @@ fn confirm_action(message: &str) -> Result<bool> {
   io::stdin().read_line(&mut input)?;
   let input = input.trim();
   Ok(input.is_empty() || input.eq_ignore_ascii_case("y"))
-}
-
-fn get_user(user: Option<String>) -> Result<String> {
-  if let Some(u) = user {
-    Ok(u)
-  } else {
-    env::var("GITHUB_USER").map_err(|_| {
-      anyhow!("User must be set via --user option or GITHUB_USER environment variable")
-    })
-  }
 }
