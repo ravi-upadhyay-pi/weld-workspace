@@ -3,7 +3,7 @@ use clap::Parser;
 #[derive(Parser, Debug)]
 #[command()]
 /// Workspace utilities for managing repositories and automatically
-/// updating package.json or Cargo.toml based on package type.
+/// updating pnpm-workspace.yaml or Cargo.toml based on package type.
 pub enum Commands {
   /// Clone an existing repository and update workspace
   Add {
@@ -26,7 +26,7 @@ pub enum Commands {
     #[arg(short, long)]
     yes: bool,
   },
-  /// Delete a repository and remove from workspace
+  /// Delete a repository from remote (and from workspace if it's added)
   Delete {
     #[arg()]
     repo_name: String,
@@ -37,7 +37,7 @@ pub enum Commands {
     #[arg(short, long)]
     yes: bool,
   },
-  /// Rename a repository and update workspace
+  /// Rename a repository (from workspace and remote, or just remote)
   Rename {
     #[arg()]
     old_name: String,

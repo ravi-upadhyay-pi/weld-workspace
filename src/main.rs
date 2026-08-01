@@ -10,8 +10,8 @@ use xshell::Shell;
 mod commands;
 mod git;
 mod github;
-mod npm;
 mod package;
+mod pnpm;
 mod rust;
 
 use crate::commands::Commands;
@@ -60,10 +60,15 @@ fn handle_add(repo_name: String, user: String) -> Result<()> {
     is_in_git_repo(),
     "This command must be run inside a git repository (workspace)."
   );
+  if Path::new(&repo_name).exists() {
+    anyhow::bail!("Directory '{}' already exists.", repo_name);
+  }
   info!("➕ Adding submodule '{}'...", repo_name);
-  let url = format!("https://github.com/{}/{}", user, repo_name);
   let sh = Shell::new()?;
+  cmd!(sh, "gh repo clone {user}/{repo_name} {repo_name}").run()?;
+  let url = format!("https://github.com/{}/{}", user, repo_name);
   cmd!(sh, "git submodule add {url} {repo_name}").run()?;
+  cmd!(sh, "git submodule sync").run()?;
   let package = get_package_handler(&repo_name);
   package.add_to_workspace(&repo_name, &user)?;
   info!("✅ Success.");
@@ -136,27 +141,27 @@ fn handle_create(repo_name: String, template: String, user: String, yes: bool) -
 }
 
 fn handle_delete(repo_name: String, user: String, yes: bool) -> Result<()> {
-  anyhow::ensure!(
-    is_in_git_repo(),
-    "This command must be run inside a git repository (workspace)."
-  );
-  let message = format!(
-    "This will delete the repository '{}' and its remote for user '{}'",
-    repo_name, user
-  );
+  let submodule_name = if is_in_git_repo() {
+    get_submodule_name(&repo_name).ok()
+  } else {
+    None
+  };
+  let message = if submodule_name.is_some() {
+    format!(
+      "This will delete the repository '{}' and its remote for user '{}'",
+      repo_name, user
+    )
+  } else {
+    format!(
+      "This will delete the remote repository '{}/{}'",
+      user, repo_name
+    )
+  };
   if !yes && !confirm_action(&message)? {
     return Ok(());
   }
-  let package = get_package_handler(&repo_name);
-  package.remove_from_workspace(&repo_name)?;
-  info!("🗑️ Removing submodule '{}'...", repo_name);
-  let sh = Shell::new()?;
-  // Deinit and remove submodule
-  cmd!(sh, "git submodule deinit -f {repo_name}").run()?;
-  cmd!(sh, "git rm -f {repo_name}").run()?;
-  let git_modules_path = format!(".git/modules/{}", repo_name);
-  if Path::new(&git_modules_path).exists() {
-    fs::remove_dir_all(git_modules_path)?;
+  if let Some(submodule_name) = submodule_name {
+    remove_submodule_from_workspace(&repo_name, &submodule_name)?;
   }
   info!(
     "🗑️ Deleting remote repository '{}' for user '{}'...",
@@ -167,11 +172,28 @@ fn handle_delete(repo_name: String, user: String, yes: bool) -> Result<()> {
   Ok(())
 }
 
+fn remove_submodule_from_workspace(repo_name: &str, submodule_name: &str) -> Result<()> {
+  let package = get_package_handler(repo_name);
+  package.remove_from_workspace(repo_name)?;
+  info!("🗑️ Removing submodule '{}'...", repo_name);
+  let sh = Shell::new()?;
+  // Deinit and remove submodule
+  cmd!(sh, "git submodule deinit -f {repo_name}").run()?;
+  cmd!(sh, "git add .gitmodules").run()?;
+  cmd!(sh, "git rm -f {repo_name}").run()?;
+  let git_modules_path = format!(".git/modules/{}", submodule_name);
+  if Path::new(&git_modules_path).exists() {
+    fs::remove_dir_all(git_modules_path)?;
+  }
+  Ok(())
+}
+
 fn handle_rename(old_name: String, new_name: String, user: String, yes: bool) -> Result<()> {
-  anyhow::ensure!(
-    is_in_git_repo(),
-    "This command must be run inside a git repository (workspace)."
-  );
+  let submodule_name = if is_in_git_repo() {
+    get_submodule_name(&old_name).ok()
+  } else {
+    None
+  };
   let message = format!(
     "This will rename the repository from '{}' to '{}' for user '{}'",
     old_name, new_name, user
@@ -179,35 +201,45 @@ fn handle_rename(old_name: String, new_name: String, user: String, yes: bool) ->
   if !yes && !confirm_action(&message)? {
     return Ok(());
   }
-  let old_submodule = get_submodule_name(&old_name)?;
-  let package = get_package_handler(&old_name);
-  package.remove_from_workspace(&old_name)?;
-  info!(
-    "🔄 Moving submodule from '{}' to '{}'...",
-    old_name, new_name
-  );
-  let sh = Shell::new()?;
-  cmd!(sh, "git mv {old_name} {new_name}").run()?;
-  info!("🔧 Renaming internal submodule config...");
-  cmd!(
-    sh,
-    "git config -f .gitmodules --rename-section submodule.{old_submodule} submodule.{new_name}"
-  )
-  .run()?;
-  let old_git_modules_path = format!(".git/modules/{}", old_submodule);
-  let new_git_modules_path = format!(".git/modules/{}", new_name);
-  fs::rename(&old_git_modules_path, &new_git_modules_path).ok();
-  let sub_git_file = Path::new(&new_name).join(".git");
-  if sub_git_file.exists() && sub_git_file.is_file() {
-    let new_gitdir_ref = format!("gitdir: ../.git/modules/{}\n", new_name);
-    fs::write(sub_git_file, new_gitdir_ref)?;
+  if let Some(old_submodule) = submodule_name {
+    let package = get_package_handler(&old_name);
+    package.remove_from_workspace(&old_name)?;
+    info!(
+      "🔄 Moving submodule from '{}' to '{}'...",
+      old_name, new_name
+    );
+    let sh = Shell::new()?;
+    cmd!(sh, "git add .gitmodules").run()?;
+    cmd!(sh, "git mv {old_name} {new_name}").run()?;
+    info!("🔧 Renaming internal submodule config...");
+    cmd!(
+      sh,
+      "git config -f .gitmodules --rename-section submodule.{old_submodule} submodule.{new_name}"
+    )
+    .run()?;
+    let old_git_modules_path = format!(".git/modules/{}", old_submodule);
+    let new_git_modules_path = format!(".git/modules/{}", new_name);
+    fs::rename(&old_git_modules_path, &new_git_modules_path).ok();
+    let sub_git_file = Path::new(&new_name).join(".git");
+    if sub_git_file.exists() && sub_git_file.is_file() {
+      let new_gitdir_ref = format!("gitdir: ../.git/modules/{}\n", new_name);
+      fs::write(sub_git_file, new_gitdir_ref)?;
+    }
+    info!("☁️ Renaming remote repository...");
+    github::rename_repo(&new_name)?;
+    info!("🔧 Updating submodule remote URL...");
+    let new_remote_url = format!("https://github.com/{}/{}", user, new_name);
+    cmd!(sh, "git submodule set-url {new_name} {new_remote_url}").run()?;
+    cmd!(
+      sh,
+      "git -C {new_name} remote set-url origin {new_remote_url}"
+    )
+    .run()?;
+    package.add_to_workspace(&new_name, &user)?;
+  } else {
+    info!("☁️ Renaming remote repository...");
+    github::rename_repo_remote(&old_name, &new_name, &user)?;
   }
-  info!("☁️ Renaming remote repository...");
-  github::rename_repo(&new_name)?;
-  info!("🔧 Updating submodule remote URL...");
-  let new_remote_url = format!("https://github.com/{}/{}", user, new_name);
-  cmd!(sh, "git submodule set-url {new_name} {new_remote_url}").run()?;
-  package.add_to_workspace(&new_name, &user)?;
   info!("✅ Success.");
   Ok(())
 }
@@ -217,17 +249,8 @@ fn handle_remove(repo_name: String) -> Result<()> {
     is_in_git_repo(),
     "This command must be run inside a git repository (workspace)."
   );
-  info!("🗑️ Removing submodule '{}'...", repo_name);
   let submodule_name = get_submodule_name(&repo_name)?;
-  let package = get_package_handler(&repo_name);
-  package.remove_from_workspace(&repo_name)?;
-  let sh = Shell::new()?;
-  cmd!(sh, "git submodule deinit -f {repo_name}").run()?;
-  cmd!(sh, "git rm -f {repo_name}").run()?;
-  let git_modules_path = format!(".git/modules/{}", submodule_name);
-  if Path::new(&git_modules_path).exists() {
-    fs::remove_dir_all(git_modules_path)?;
-  }
+  remove_submodule_from_workspace(&repo_name, &submodule_name)?;
   info!("✅ Success.");
   Ok(())
 }

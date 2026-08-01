@@ -72,7 +72,9 @@ pub fn find_git_repos(dir: &str) -> Result<Vec<std::path::PathBuf>> {
   let submodules = repo.submodules()?;
   for submodule in submodules {
     let full_path = repo.workdir().unwrap().join(submodule.path());
-    if full_path.exists() { repos.push(full_path); }
+    if full_path.exists() {
+      repos.push(full_path);
+    }
   }
   Ok(repos)
 }

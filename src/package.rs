@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use crate::npm::Bun;
+use crate::pnpm::Pnpm;
 use crate::rust::Rust;
 
 pub trait Package {
@@ -13,8 +13,8 @@ pub trait Package {
 pub fn get_package_handler(repo_name: &str) -> &'static dyn Package {
   if Rust.is(repo_name) {
     &Rust
-  } else if Bun.is(repo_name) {
-    &Bun
+  } else if Pnpm.is(repo_name) {
+    &Pnpm
   } else {
     &Plain
   }

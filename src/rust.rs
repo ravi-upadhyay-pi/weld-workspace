@@ -36,8 +36,8 @@ fn add_to_cargo_toml(crate_name: &str, github_user: &str) -> Result<()> {
     "📦 Adding crate '{}' to workspace Cargo.toml...",
     crate_name
   );
-  let content = fs::read_to_string("Cargo.toml")?;
-  let mut data: WorkspaceCargoToml = toml::from_str(&content)?;
+  let workspace_missing = !std::path::Path::new("Cargo.toml").exists();
+  let mut data = read_workspace_cargo_toml()?;
   let crate_str = crate_name.to_string();
   if !data.workspace.members.contains(&crate_str) {
     data.workspace.members.push(crate_str);
@@ -53,6 +53,9 @@ fn add_to_cargo_toml(crate_name: &str, github_user: &str) -> Result<()> {
   data.patch.insert(patch_key, patch_entry);
   let new_content = toml::to_string(&data)?;
   fs::write("Cargo.toml", new_content)?;
+  if workspace_missing {
+    info!("🌱 Created workspace Cargo.toml (did not exist before).");
+  }
   Ok(())
 }
 
@@ -65,8 +68,7 @@ fn remove_from_cargo_toml(crate_name: &str) -> Result<()> {
     "📦 Removing crate '{}' from workspace Cargo.toml...",
     crate_name
   );
-  let content = fs::read_to_string("Cargo.toml")?;
-  let mut data: WorkspaceCargoToml = toml::from_str(&content)?;
+  let mut data = read_workspace_cargo_toml()?;
   data.workspace.members.retain(|m| m != crate_name);
   // Remove the crate from patch entries
   let mut keys_to_remove = Vec::new();
@@ -86,6 +88,18 @@ fn remove_from_cargo_toml(crate_name: &str) -> Result<()> {
   Ok(())
 }
 
+fn read_workspace_cargo_toml() -> Result<WorkspaceCargoToml> {
+  let content = match fs::read_to_string("Cargo.toml") {
+    Ok(c) => c,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+    Err(e) => return Err(e.into()),
+  };
+  if content.trim().is_empty() {
+    return Ok(WorkspaceCargoToml::default());
+  }
+  Ok(toml::from_str(&content)?)
+}
+
 fn set_crate_name(crate_name: &str) -> Result<()> {
   let path = format!("{}/Cargo.toml", crate_name);
   let content = fs::read_to_string(&path)?;
@@ -96,7 +110,7 @@ fn set_crate_name(crate_name: &str) -> Result<()> {
   Ok(())
 }
 
-#[derive(Deserialize, Serialize, Debug)]
+#[derive(Deserialize, Serialize, Debug, Default)]
 struct WorkspaceCargoToml {
   #[serde(default)]
   workspace: Workspace,
