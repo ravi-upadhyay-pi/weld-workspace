@@ -56,4 +56,12 @@ fn create_in_workspace_adds_submodule_and_manifest() {
     "pkg json: {}",
     pkg_json
   );
+  assert!(
+    ws.join(".git").join("modules").join("pkg").is_dir(),
+    "gitdir must be absorbed into .git/modules"
+  );
+  assert!(
+    !ws.join("pkg").join(".git").is_dir(),
+    "no standalone .git dir inside submodule"
+  );
 }

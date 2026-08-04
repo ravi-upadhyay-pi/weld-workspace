@@ -255,6 +255,14 @@ fn add_succeeds_when_remote_exists() {
     git(&ws, &["config", "-f", ".gitmodules", "submodule.solo.url"]).trim(),
     "https://github.com/testuser/solo"
   );
+  assert!(
+    ws.join(".git").join("modules").join("solo").is_dir(),
+    "gitdir must be absorbed into .git/modules"
+  );
+  assert!(
+    !ws.join("solo").join(".git").is_dir(),
+    "no standalone .git dir inside submodule"
+  );
   let log = fake.log();
   assert!(
     log.contains("repo clone testuser/solo solo"),

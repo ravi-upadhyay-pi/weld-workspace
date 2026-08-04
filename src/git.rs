@@ -4,21 +4,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
-const LINE_SEPARATOR: &str = "-----------------------------------------------";
-const UNCOMMITTED_SECTION_SYMBOL: &str = "🚨";
-const OUT_OF_SYNC_SECTION_SYMBOL: &str = "⚠️";
-const CLEAN_SECTION_SYMBOL: &str = "✅";
-pub const REPO_SYMBOL: &str = "📁";
-const EMOJI_AHEAD: &str = "⬆️";
-const EMOJI_BEHIND: &str = "⬇️";
-const EMOJI_DIVERGED: &str = "🔄";
-const EMOJI_NO_REMOTE: &str = "❓";
+const SYMBOL_AHEAD: &str = "A";
+const SYMBOL_BEHIND: &str = "B";
+const SYMBOL_DIVERGED: &str = "D";
+const SYMBOL_IN_SYNC: &str = "S";
+const SYMBOL_NEW_BRANCH: &str = "N";
+const IGNORED_BRANCHES: [&str; 2] = ["gitbutler/target", "gitbutler/workspace"];
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct RepoStatus {
   pub name: String,
   pub branch_state: HashMap<String, PushState>,
   pub uncommitted_count: usize,
+  pub last_fetch_unix: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -36,31 +34,26 @@ pub fn status(remote: &str) -> Result<()> {
     .into_iter()
     .map(|repo_path| get_repo_status(&repo_path, remote))
     .collect::<Result<_>>()?;
-  let statuses = statuses;
-  let mut uncommitted_changes: Vec<&RepoStatus> = Vec::new();
-  let mut branch_out_of_sync: Vec<&RepoStatus> = Vec::new();
-  let mut clean: Vec<&RepoStatus> = Vec::new();
+  let max_name_len = statuses
+    .iter()
+    .map(|status| status.name.len())
+    .max()
+    .unwrap_or(0);
   for status in &statuses {
-    let has_uncommitted_changes = status.uncommitted_count > 0;
-    let has_branch_out_of_sync = has_out_of_sync_branch(status);
-    let is_clean = !has_uncommitted_changes && !has_branch_out_of_sync;
-    if has_uncommitted_changes {
-      uncommitted_changes.push(status);
-    }
-    if has_branch_out_of_sync {
-      branch_out_of_sync.push(status);
-    }
-    if is_clean {
-      clean.push(status);
+    if status.uncommitted_count > 0 {
+      println!("{}", format_repo_line(status, max_name_len));
     }
   }
-  print_uncommitted_changes(&uncommitted_changes);
-  print_branch_out_of_sync(&branch_out_of_sync);
-  print_clean(&clean);
-  println!(
-    "Legend: {} ahead, {} behind, {} diverged, {} no-remote",
-    EMOJI_AHEAD, EMOJI_BEHIND, EMOJI_DIVERGED, EMOJI_NO_REMOTE
-  );
+  for status in &statuses {
+    if status.uncommitted_count == 0 && has_out_of_sync_branch(status) {
+      println!("{}", format_repo_line(status, max_name_len));
+    }
+  }
+  for status in &statuses {
+    if status.uncommitted_count == 0 && !has_out_of_sync_branch(status) {
+      println!("{}", format_repo_line(status, max_name_len));
+    }
+  }
   Ok(())
 }
 
@@ -90,6 +83,9 @@ fn get_repo_status(repo_path: &Path, remote: &str) -> Result<RepoStatus> {
   for branch_result in branches {
     let (branch, _) = branch_result?;
     let branch_name = branch.name()?.unwrap_or("unknown");
+    if IGNORED_BRANCHES.contains(&branch_name) {
+      continue;
+    }
     let push_state = get_branch_status(&repo, branch_name, remote)?;
     branch_state.insert(branch_name.to_string(), push_state);
   }
@@ -101,11 +97,23 @@ fn get_repo_status(repo_path: &Path, remote: &str) -> Result<RepoStatus> {
     .file_name()
     .map(|n| n.to_string_lossy().to_string())
     .unwrap_or_else(|| repo_path.to_string_lossy().to_string());
+  let last_fetch_unix = last_fetch_time(&repo);
   Ok(RepoStatus {
     name,
     branch_state,
     uncommitted_count,
+    last_fetch_unix,
   })
+}
+
+fn last_fetch_time(repo: &Repository) -> Option<u64> {
+  let fetch_head = repo.path().join("FETCH_HEAD");
+  let modified = fetch_head.metadata().ok()?.modified().ok()?;
+  modified
+    .duration_since(std::time::UNIX_EPOCH)
+    .ok()?
+    .as_secs()
+    .into()
 }
 
 fn get_branch_status(repo: &Repository, branch_name: &str, remote: &str) -> Result<PushState> {
@@ -146,56 +154,50 @@ fn has_out_of_sync_branch(status: &RepoStatus) -> bool {
   false
 }
 
-fn print_uncommitted_changes(repos: &[&RepoStatus]) {
-  if repos.is_empty() {
-    return;
+fn format_repo_line(status: &RepoStatus, max_name_len: usize) -> String {
+  let mut details = Vec::new();
+  if status.uncommitted_count > 0 {
+    details.push(format!("{} files", status.uncommitted_count));
   }
-  println!(
-    "{} Action Required: Uncommitted Changes ({})",
-    UNCOMMITTED_SECTION_SYMBOL,
-    repos.len()
-  );
-  println!("{}", LINE_SEPARATOR);
-  for status in repos {
-    println!(
-      " {} {} ({} files)",
-      REPO_SYMBOL, status.name, status.uncommitted_count
-    );
+  let branch_indicators = format_branch_indicators(&status.branch_state);
+  if !branch_indicators.is_empty() {
+    details.push(branch_indicators);
   }
-  println!();
+  if details.is_empty() {
+    let mut clean_detail = SYMBOL_IN_SYNC.to_string();
+    if let Some(fetch_unix) = status.last_fetch_unix {
+      clean_detail.push_str(&format!(" {}", format_fetch_age(fetch_unix)));
+    }
+    details.push(clean_detail);
+  }
+  format!(
+    "{:<width$}  {}",
+    status.name,
+    details.join(", "),
+    width = max_name_len
+  )
 }
 
-fn print_branch_out_of_sync(repos: &[&RepoStatus]) {
-  if repos.is_empty() {
-    return;
+fn format_fetch_age(fetch_unix: u64) -> String {
+  let now = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .unwrap_or_default()
+    .as_secs();
+  let secs = now.saturating_sub(fetch_unix);
+  let days = secs / 86_400;
+  if days >= 1 {
+    return format!("{}d", days);
   }
-  println!(
-    "{} Branch out of sync ({})",
-    OUT_OF_SYNC_SECTION_SYMBOL,
-    repos.len()
-  );
-  println!("{}", LINE_SEPARATOR);
-  for status in repos {
-    let branch_indicators = format_branch_indicators(&status.branch_state);
-    println!(" {} {}    {}", REPO_SYMBOL, status.name, branch_indicators);
+  let hours = secs / 3_600;
+  if hours >= 1 {
+    return format!("{}h", hours);
   }
-  println!();
-}
-
-fn print_clean(repos: &[&RepoStatus]) {
-  if repos.is_empty() {
-    return;
+  let minutes = secs / 60;
+  if minutes >= 1 {
+    format!("{}m", minutes)
+  } else {
+    "now".to_string()
   }
-  println!(
-    "{} Clean & Up-to-Date ({})",
-    CLEAN_SECTION_SYMBOL,
-    repos.len()
-  );
-  println!("{}", LINE_SEPARATOR);
-  for status in repos {
-    println!(" {} {}", REPO_SYMBOL, status.name);
-  }
-  println!();
 }
 
 fn format_branch_indicators(branch_state: &HashMap<String, PushState>) -> String {
@@ -205,18 +207,14 @@ fn format_branch_indicators(branch_state: &HashMap<String, PushState>) -> String
   for (branch, state) in branches {
     let indicator = match state {
       PushState::UpToDate => continue, // Skip up-to-date branches
-      PushState::Ahead => EMOJI_AHEAD,
-      PushState::Behind => EMOJI_BEHIND,
-      PushState::Diverged => EMOJI_DIVERGED,
-      PushState::NoRemote => EMOJI_NO_REMOTE,
+      PushState::Ahead => SYMBOL_AHEAD,
+      PushState::Behind => SYMBOL_BEHIND,
+      PushState::Diverged => SYMBOL_DIVERGED,
+      PushState::NoRemote => SYMBOL_NEW_BRANCH,
     };
     indicators.push(format!("{} {}", indicator, branch));
   }
-  if indicators.is_empty() {
-    String::new()
-  } else {
-    format!("({})", indicators.join(", "))
-  }
+  indicators.join(", ")
 }
 
 pub fn get_submodule_name(path: &str) -> Result<String> {

@@ -68,6 +68,7 @@ fn handle_add(repo_name: String, user: String) -> Result<()> {
   cmd!(sh, "gh repo clone {user}/{repo_name} {repo_name}").run()?;
   let url = format!("https://github.com/{}/{}", user, repo_name);
   cmd!(sh, "git submodule add {url} {repo_name}").run()?;
+  cmd!(sh, "git submodule absorbgitdirs {repo_name}").run()?;
   cmd!(sh, "git submodule sync").run()?;
   let package = get_package_handler(&repo_name);
   package.add_to_workspace(&repo_name, &user)?;
@@ -125,6 +126,7 @@ fn handle_create(repo_name: String, template: String, user: String, yes: bool) -
   if is_workspace {
     info!("🔗 Adding as submodule...");
     cmd!(ws_sh, "git submodule add ./{repo_name} {repo_name}").run()?;
+    cmd!(ws_sh, "git submodule absorbgitdirs {repo_name}").run()?;
     info!("🔧 Updating submodule remote URL...");
     let remote_url = format!("https://github.com/{}/{}", user, repo_name);
     cmd!(

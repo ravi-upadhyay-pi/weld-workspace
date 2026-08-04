@@ -56,6 +56,7 @@ pub enum Commands {
     repo_name: String,
   },
   /// Show status of all git repos in workspace
+  #[command(after_help = "Legend: A: ahead, B: behind, D: diverged, S: synced, N: new")]
   Status {
     #[arg(short, long, default_value = "origin")]
     remote: String,
