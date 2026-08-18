@@ -4,17 +4,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::gitbutler;
+
 const SYMBOL_AHEAD: &str = "A";
 const SYMBOL_BEHIND: &str = "B";
 const SYMBOL_DIVERGED: &str = "D";
 const SYMBOL_IN_SYNC: &str = "S";
 const SYMBOL_NEW_BRANCH: &str = "N";
-const IGNORED_BRANCHES: [&str; 2] = ["gitbutler/target", "gitbutler/workspace"];
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct RepoStatus {
   pub name: String,
   pub branch_state: HashMap<String, PushState>,
+  pub active_branches: Vec<String>,
   pub uncommitted_count: usize,
   pub last_fetch_unix: Option<u64>,
 }
@@ -83,11 +85,20 @@ fn get_repo_status(repo_path: &Path, remote: &str) -> Result<RepoStatus> {
   for branch_result in branches {
     let (branch, _) = branch_result?;
     let branch_name = branch.name()?.unwrap_or("unknown");
-    if IGNORED_BRANCHES.contains(&branch_name) {
+    if gitbutler::IGNORED_BRANCHES.contains(&branch_name) {
       continue;
     }
     let push_state = get_branch_status(&repo, branch_name, remote)?;
     branch_state.insert(branch_name.to_string(), push_state);
+  }
+  let active_branches = get_active_branches(&repo);
+  for active in &active_branches {
+    if !branch_state.contains_key(active) && !gitbutler::IGNORED_BRANCHES.contains(&active.as_str())
+    {
+      if let Ok(state) = get_branch_status(&repo, active, remote) {
+        branch_state.insert(active.clone(), state);
+      }
+    }
   }
   let mut status_opts = StatusOptions::new();
   status_opts.include_untracked(true);
@@ -101,9 +112,40 @@ fn get_repo_status(repo_path: &Path, remote: &str) -> Result<RepoStatus> {
   Ok(RepoStatus {
     name,
     branch_state,
+    active_branches,
     uncommitted_count,
     last_fetch_unix,
   })
+}
+
+fn get_active_branches(repo: &Repository) -> Vec<String> {
+  let head = match repo.head() {
+    Ok(head) => head,
+    Err(_) => return Vec::new(),
+  };
+
+  let head_name = head.shorthand().unwrap_or("");
+  if head_name == "gitbutler/workspace" {
+    let gb_branches = gitbutler::get_active_branches(repo);
+    if !gb_branches.is_empty() {
+      return gb_branches;
+    }
+    if let Some(target) = gitbutler::get_target_branch(repo) {
+      return vec![target];
+    }
+    return vec!["main".to_string()];
+  }
+
+  if head.is_branch() {
+    if let Some(name) = head.shorthand() {
+      return vec![name.to_string()];
+    }
+  } else if let Ok(commit) = head.peel_to_commit() {
+    let id_str = commit.id().to_string();
+    return vec![format!("HEAD({})", &id_str[..7.min(id_str.len())])];
+  }
+
+  Vec::new()
 }
 
 fn last_fetch_time(repo: &Repository) -> Option<u64> {
@@ -159,11 +201,11 @@ fn format_repo_line(status: &RepoStatus, max_name_len: usize) -> String {
   if status.uncommitted_count > 0 {
     details.push(format!("{} files", status.uncommitted_count));
   }
-  let branch_indicators = format_branch_indicators(&status.branch_state);
+  let branch_indicators = format_branch_indicators(&status.branch_state, &status.active_branches);
   if !branch_indicators.is_empty() {
     details.push(branch_indicators);
   }
-  if details.is_empty() {
+  if status.uncommitted_count == 0 && !has_out_of_sync_branch(status) {
     let mut clean_detail = SYMBOL_IN_SYNC.to_string();
     if let Some(fetch_unix) = status.last_fetch_unix {
       clean_detail.push_str(&format!(" {}", format_fetch_age(fetch_unix)));
@@ -200,19 +242,38 @@ fn format_fetch_age(fetch_unix: u64) -> String {
   }
 }
 
-fn format_branch_indicators(branch_state: &HashMap<String, PushState>) -> String {
+fn format_branch_indicators(
+  branch_state: &HashMap<String, PushState>,
+  active_branches: &[String],
+) -> String {
   let mut indicators = Vec::new();
   let mut branches: Vec<_> = branch_state.iter().collect();
   branches.sort_by_key(|(name, _)| *name);
   for (branch, state) in branches {
+    let is_active = active_branches.contains(branch);
+    let branch_display = if is_active {
+      format!("*{}", branch)
+    } else {
+      branch.to_string()
+    };
     let indicator = match state {
-      PushState::UpToDate => continue, // Skip up-to-date branches
+      PushState::UpToDate => {
+        if is_active {
+          indicators.push(branch_display);
+        }
+        continue;
+      }
       PushState::Ahead => SYMBOL_AHEAD,
       PushState::Behind => SYMBOL_BEHIND,
       PushState::Diverged => SYMBOL_DIVERGED,
       PushState::NoRemote => SYMBOL_NEW_BRANCH,
     };
-    indicators.push(format!("{} {}", indicator, branch));
+    indicators.push(format!("{} {}", indicator, branch_display));
+  }
+  for active in active_branches {
+    if !branch_state.contains_key(active) {
+      indicators.push(format!("*{}", active));
+    }
   }
   indicators.join(", ")
 }

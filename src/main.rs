@@ -9,6 +9,7 @@ use xshell::Shell;
 
 mod commands;
 mod git;
+mod gitbutler;
 mod github;
 mod package;
 mod pnpm;
