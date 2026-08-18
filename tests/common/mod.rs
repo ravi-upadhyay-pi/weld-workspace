@@ -114,6 +114,7 @@ impl FakeGh {
     }
   }
 
+  #[allow(dead_code)]
   pub fn log(&self) -> String {
     fs::read_to_string(&self.log_file).unwrap_or_default()
   }

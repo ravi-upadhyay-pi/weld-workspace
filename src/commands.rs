@@ -1,9 +1,16 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
-#[command()]
-/// Workspace utilities for managing repositories and automatically
-/// updating pnpm-workspace.yaml or Cargo.toml based on package type.
+#[command(
+  name = "wsu",
+  about = "Workspace utilities for managing repositories and automatically updating pnpm-workspace.yaml or Cargo.toml based on package type."
+)]
+pub struct Cli {
+  #[command(subcommand)]
+  pub command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
 pub enum Commands {
   /// Clone an existing repository and update workspace
   Add {

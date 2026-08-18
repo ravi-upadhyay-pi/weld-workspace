@@ -39,8 +39,8 @@ fn status_lists_workspace_and_submodules() {
 }
 
 #[test]
-fn status_ignores_gitbutler_branches() {
-  let base = unique_dir("status-gitbutler");
+fn status_runs_by_default_without_subcommand() {
+  let base = unique_dir("status-default");
   let fake = FakeGh::new();
   assert_success(&run_wsu(
     &base,
@@ -48,24 +48,13 @@ fn status_ignores_gitbutler_branches() {
     &["init", "ws", "--user", "testuser"],
   ));
   let ws = base.join("ws");
-  git(&ws, &["branch", "gitbutler/target"]);
-  git(&ws, &["branch", "gitbutler/workspace"]);
-  git(&ws, &["branch", "feature/foo"]);
 
-  let out = run_wsu(&ws, &fake, &["status"]);
+  // Run wsu without any subcommands
+  let out = run_wsu(&ws, &fake, &[]);
   assert_success(&out);
   let stdout = String::from_utf8_lossy(&out.stdout);
-  assert!(!stdout.contains("gitbutler"), "stdout: {}", stdout);
-  assert!(
-    stdout.contains("feature/foo"),
-    "non-ignored branches must still be reported: {}",
-    stdout
-  );
-  assert!(
-    stdout.contains("N feature/foo"),
-    "no-remote branches must use 'N': {}",
-    stdout
-  );
+  assert!(stdout.contains("ws"), "stdout: {}", stdout);
+  assert!(stdout.contains("N *main"), "stdout: {}", stdout);
 }
 
 #[test]
@@ -99,6 +88,11 @@ archived = false
   assert_success(&out);
   let stdout = String::from_utf8_lossy(&out.stdout);
   assert!(!stdout.contains("gitbutler"), "stdout: {}", stdout);
+  assert!(
+    !stdout.contains("main"),
+    "dormant local main branch should not be reported in gitbutler mode: {}",
+    stdout
+  );
   assert!(
     stdout.contains("N *feature/my-virtual-branch"),
     "gitbutler active virtual branch must have asterisk: {}",

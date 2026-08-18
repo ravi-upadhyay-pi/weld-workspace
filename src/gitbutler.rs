@@ -1,9 +1,8 @@
+use crate::git::{get_branch_status, PushState};
 use git2::{BranchType, Repository};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
-
-pub const IGNORED_BRANCHES: [&str; 2] = ["gitbutler/target", "gitbutler/workspace"];
 
 #[derive(Deserialize, Debug)]
 struct VirtualBranchesFile {
@@ -29,6 +28,41 @@ struct VirtualBranchHead {
   name: Option<String>,
   #[serde(default)]
   archived: Option<bool>,
+}
+
+/// Returns whether the repository is currently in GitButler workspace mode.
+pub fn is_gitbutler_workspace(repo: &Repository) -> bool {
+  repo
+    .head()
+    .ok()
+    .and_then(|h| h.shorthand().map(|s| s.to_string()))
+    .map(|s| s == "gitbutler/workspace")
+    .unwrap_or(false)
+}
+
+/// Retrieves active virtual branches and their push states for a GitButler repository.
+pub fn get_repo_status_details(
+  repo: &Repository,
+  remote: &str,
+) -> (Vec<String>, HashMap<String, PushState>) {
+  let active_branches = get_active_branches(repo);
+  let mut branch_state = HashMap::new();
+
+  for active in &active_branches {
+    if let Ok(state) = get_branch_status(repo, active, remote) {
+      branch_state.insert(active.clone(), state);
+    }
+  }
+
+  let reported_active = if !active_branches.is_empty() {
+    active_branches
+  } else if let Some(target) = get_target_branch(repo) {
+    vec![target]
+  } else {
+    vec!["main".to_string()]
+  };
+
+  (reported_active, branch_state)
 }
 
 /// Returns the list of active virtual branches applied in the GitButler workspace.

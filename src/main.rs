@@ -15,7 +15,7 @@ mod package;
 mod pnpm;
 mod rust;
 
-use crate::commands::Commands;
+use crate::commands::{Cli, Commands};
 use crate::git::{get_submodule_name, is_in_git_repo};
 use crate::package::get_package_handler;
 
@@ -25,8 +25,11 @@ async fn main() -> Result<()> {
     .filter_level(log::LevelFilter::Info)
     .format(|buf, record| writeln!(buf, "{}", record.args()))
     .init();
-  let args = Commands::parse();
-  handle(args)?;
+  let args = Cli::parse();
+  let command = args.command.unwrap_or_else(|| Commands::Status {
+    remote: "origin".to_string(),
+  });
+  handle(command)?;
   Ok(())
 }
 

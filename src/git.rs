@@ -80,26 +80,27 @@ pub fn is_in_git_repo() -> bool {
 
 fn get_repo_status(repo_path: &Path, remote: &str) -> Result<RepoStatus> {
   let repo = Repository::open(repo_path)?;
-  let mut branch_state = HashMap::new();
-  let branches = repo.branches(Some(BranchType::Local))?;
-  for branch_result in branches {
-    let (branch, _) = branch_result?;
-    let branch_name = branch.name()?.unwrap_or("unknown");
-    if gitbutler::IGNORED_BRANCHES.contains(&branch_name) {
-      continue;
+  let (active_branches, branch_state) = if gitbutler::is_gitbutler_workspace(&repo) {
+    gitbutler::get_repo_status_details(&repo, remote)
+  } else {
+    let mut branch_state = HashMap::new();
+    let branches = repo.branches(Some(BranchType::Local))?;
+    for branch_result in branches {
+      let (branch, _) = branch_result?;
+      let branch_name = branch.name()?.unwrap_or("unknown");
+      let push_state = get_branch_status(&repo, branch_name, remote)?;
+      branch_state.insert(branch_name.to_string(), push_state);
     }
-    let push_state = get_branch_status(&repo, branch_name, remote)?;
-    branch_state.insert(branch_name.to_string(), push_state);
-  }
-  let active_branches = get_active_branches(&repo);
-  for active in &active_branches {
-    if !branch_state.contains_key(active) && !gitbutler::IGNORED_BRANCHES.contains(&active.as_str())
-    {
-      if let Ok(state) = get_branch_status(&repo, active, remote) {
-        branch_state.insert(active.clone(), state);
+    let active_branches = get_active_branches(&repo);
+    for active in &active_branches {
+      if !branch_state.contains_key(active) {
+        if let Ok(state) = get_branch_status(&repo, active, remote) {
+          branch_state.insert(active.clone(), state);
+        }
       }
     }
-  }
+    (active_branches, branch_state)
+  };
   let mut status_opts = StatusOptions::new();
   status_opts.include_untracked(true);
   let statuses = repo.statuses(Some(&mut status_opts))?;
@@ -124,18 +125,6 @@ fn get_active_branches(repo: &Repository) -> Vec<String> {
     Err(_) => return Vec::new(),
   };
 
-  let head_name = head.shorthand().unwrap_or("");
-  if head_name == "gitbutler/workspace" {
-    let gb_branches = gitbutler::get_active_branches(repo);
-    if !gb_branches.is_empty() {
-      return gb_branches;
-    }
-    if let Some(target) = gitbutler::get_target_branch(repo) {
-      return vec![target];
-    }
-    return vec!["main".to_string()];
-  }
-
   if head.is_branch() {
     if let Some(name) = head.shorthand() {
       return vec![name.to_string()];
@@ -158,7 +147,11 @@ fn last_fetch_time(repo: &Repository) -> Option<u64> {
     .into()
 }
 
-fn get_branch_status(repo: &Repository, branch_name: &str, remote: &str) -> Result<PushState> {
+pub(crate) fn get_branch_status(
+  repo: &Repository,
+  branch_name: &str,
+  remote: &str,
+) -> Result<PushState> {
   let local_branch = repo.find_branch(branch_name, BranchType::Local)?;
   let local_commit = local_branch.get().peel_to_commit()?;
   let remote_name = format!("{}/{}", remote, branch_name);
