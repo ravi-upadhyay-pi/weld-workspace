@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 #[derive(Parser, Debug)]
 #[command(
   name = "wsu",
-  about = "Workspace utilities for managing repositories and automatically updating pnpm-workspace.yaml or Cargo.toml based on package type."
+  about = "Workspace utilities for managing repositories and workspaces (Bazel, Buck2, Cargo, pnpm)"
 )]
 pub struct Cli {
   #[command(subcommand)]

@@ -8,6 +8,7 @@ use xshell::cmd;
 use xshell::Shell;
 
 mod bazel;
+mod buck2;
 mod commands;
 mod git;
 mod gitbutler;

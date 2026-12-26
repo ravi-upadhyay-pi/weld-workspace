@@ -28,9 +28,9 @@ With `wsu`, every package stays a clean, focused, standalone Git repository with
 
 ```
 wsu
-Workspace utilities for managing repositories and workspaces
+Workspace utilities for managing repositories and workspaces (Bazel, Buck2, Cargo, pnpm)
 
-Usage: wsu <COMMAND>
+Usage: wsu [COMMAND]
 
 Commands:
   add     Clone an existing repository and update workspace
@@ -39,8 +39,20 @@ Commands:
   rename  Rename a repository (from workspace and remote, or just remote)
   remove  Remove a repository from workspace (rm -rf only)
   status  Show status of all git repos in workspace
+  init    Initialize a new workspace
   help    Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
 ```
+
+Running `wsu` with no subcommand defaults to `wsu status`.
+
+## Workspace Integration
+
+When a repository is added, created, renamed, or removed, `wsu` detects its build/package files (including polyglot repos with multiple manifests) and updates the workspace root configuration automatically:
+
+- **Bazel (`MODULE.bazel` / Bzlmod):** Detects `<repo>/MODULE.bazel`, wires `local_path_override(module_name = ..., path = ...)` into the workspace root `MODULE.bazel` (creating it if absent, and adding `bazel_dep` only if not already declared), and reversibly disables any conflicting remote override (`git_override`, `archive_override`, `single_version_override`, `multiple_version_override`). Removing the local checkout deletes the local override and restores the original remote dependency.
+- **Buck2 (`.buckconfig` `[repositories]`):** Detects `<repo>/.buckconfig`, `.buckroot`, `BUCK`, or `BUCK.v2`, wires `<cell> = <repo>` under `[repositories]` (or `[cells]`) in the workspace root `.buckconfig` (creating `.buckconfig` and `.buckroot` if absent), and reversibly preserves any prior remote cell path and `[external_cells]` entry so removing the local checkout falls back cleanly to the remote cell.
+- **Cargo (`Cargo.toml`) & pnpm (`pnpm-workspace.yaml`):** Continues supporting Rust workspace members/patches and pnpm workspaces alongside Bazel and Buck2.
+- **Unified Status (`wsu status`):** Reports Git branch/dirty/sync state for the workspace root and every checked-out repository, annotated with active `[bazel:<module>]` / `[buck2:<cell>]` overrides and flagging missing local checkouts.

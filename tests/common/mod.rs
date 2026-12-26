@@ -226,6 +226,21 @@ pub fn write_bazel_template(dir: &Path, module_name: &str) -> PathBuf {
 }
 
 #[allow(dead_code)]
+pub fn write_buck2_template(dir: &Path, cell_name: Option<&str>) -> PathBuf {
+  let tag = cell_name.unwrap_or("plain");
+  let tpl = dir.join(format!("buck2-template-{}", tag));
+  fs::create_dir_all(&tpl).unwrap();
+  let mut buckconfig = String::from("[repositories]\nroot = .\n");
+  if let Some(cell) = cell_name {
+    buckconfig.push_str(&format!("{} = .\n", cell));
+  }
+  fs::write(tpl.join(".buckconfig"), buckconfig).unwrap();
+  fs::write(tpl.join(".buckroot"), "").unwrap();
+  fs::write(tpl.join("BUCK"), "filegroup(name = \"all\", srcs = [])\n").unwrap();
+  tpl
+}
+
+#[allow(dead_code)]
 pub fn read_manifest(ws: &Path) -> String {
   fs::read_to_string(ws.join("pnpm-workspace.yaml")).unwrap_or_default()
 }

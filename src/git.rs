@@ -1,9 +1,11 @@
 use anyhow::Result;
 use git2::{BranchType, Repository, StatusOptions};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
+use crate::bazel::{self, normalize_rel_path};
+use crate::buck2;
 use crate::gitbutler;
 
 const SYMBOL_AHEAD: &str = "A";
@@ -19,6 +21,10 @@ pub struct RepoStatus {
   pub active_branches: Vec<String>,
   pub uncommitted_count: usize,
   pub last_fetch_unix: Option<u64>,
+  #[serde(default)]
+  pub workspace_tags: Vec<String>,
+  #[serde(default)]
+  pub missing: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -31,44 +37,113 @@ pub enum PushState {
 }
 
 pub fn status(remote: &str) -> Result<()> {
-  let repos = find_git_repos(".")?;
-  let statuses: Vec<_> = repos
+  let root_path = Path::new(".").canonicalize()?;
+  let override_index = collect_workspace_overrides();
+  let repos = find_git_repos_with_overrides(&root_path, &override_index)?;
+  let mut statuses: Vec<RepoStatus> = repos
     .into_iter()
-    .map(|repo_path| get_repo_status(&repo_path, remote))
+    .map(|repo_path| {
+      let mut status = get_repo_status(&repo_path, remote)?;
+      if let Ok(rel) = repo_path.strip_prefix(&root_path) {
+        let key = normalize_rel_path(&rel.to_string_lossy()).to_string();
+        if let Some(info) = override_index.get(&key) {
+          status.workspace_tags = info.tags.clone();
+        }
+      }
+      Ok(status)
+    })
     .collect::<Result<_>>()?;
+  for (rel_path, info) in &override_index {
+    if info.warn_if_missing && !root_path.join(rel_path).exists() {
+      statuses.push(RepoStatus {
+        name: rel_path.clone(),
+        branch_state: HashMap::new(),
+        active_branches: Vec::new(),
+        uncommitted_count: 0,
+        last_fetch_unix: None,
+        workspace_tags: info.tags.clone(),
+        missing: true,
+      });
+    }
+  }
   let max_name_len = statuses
     .iter()
     .map(|status| status.name.len())
     .max()
     .unwrap_or(0);
   for status in &statuses {
-    if status.uncommitted_count > 0 {
+    if status.missing || status.uncommitted_count > 0 {
       println!("{}", format_repo_line(status, max_name_len));
     }
   }
   for status in &statuses {
-    if status.uncommitted_count == 0 && has_out_of_sync_branch(status) {
+    if !status.missing && status.uncommitted_count == 0 && has_out_of_sync_branch(status) {
       println!("{}", format_repo_line(status, max_name_len));
     }
   }
   for status in &statuses {
-    if status.uncommitted_count == 0 && !has_out_of_sync_branch(status) {
+    if !status.missing && status.uncommitted_count == 0 && !has_out_of_sync_branch(status) {
       println!("{}", format_repo_line(status, max_name_len));
     }
   }
   Ok(())
 }
 
-pub fn find_git_repos(dir: &str) -> Result<Vec<std::path::PathBuf>> {
+struct OverrideInfo {
+  tags: Vec<String>,
+  warn_if_missing: bool,
+}
+
+fn collect_workspace_overrides() -> BTreeMap<String, OverrideInfo> {
+  let mut index: BTreeMap<String, OverrideInfo> = BTreeMap::new();
+  for entry in bazel::workspace_overrides() {
+    let key = normalize_rel_path(&entry.path).to_string();
+    let info = index.entry(key).or_insert_with(|| OverrideInfo {
+      tags: Vec::new(),
+      warn_if_missing: false,
+    });
+    info.tags.push(format!("bazel:{}", entry.module_name));
+    info.warn_if_missing = true;
+  }
+  for entry in buck2::workspace_overrides() {
+    let key = normalize_rel_path(&entry.path).to_string();
+    let info = index.entry(key).or_insert_with(|| OverrideInfo {
+      tags: Vec::new(),
+      warn_if_missing: false,
+    });
+    info.tags.push(format!("buck2:{}", entry.cell_name));
+    if entry.managed {
+      info.warn_if_missing = true;
+    }
+  }
+  index
+}
+
+fn find_git_repos_with_overrides(
+  root_path: &Path,
+  override_index: &BTreeMap<String, OverrideInfo>,
+) -> Result<Vec<PathBuf>> {
   let mut repos = Vec::new();
-  let root_path = Path::new(dir).canonicalize()?;
-  repos.push(root_path.clone());
-  let repo = Repository::open(&root_path)?;
-  let submodules = repo.submodules()?;
-  for submodule in submodules {
+  let mut seen = HashSet::new();
+  seen.insert(root_path.to_path_buf());
+  repos.push(root_path.to_path_buf());
+  let repo = Repository::open(root_path)?;
+  for submodule in repo.submodules()? {
     let full_path = repo.workdir().unwrap().join(submodule.path());
     if full_path.join(".git").exists() {
-      repos.push(full_path);
+      let canonical = full_path.canonicalize().unwrap_or(full_path);
+      if seen.insert(canonical.clone()) {
+        repos.push(canonical);
+      }
+    }
+  }
+  for rel_path in override_index.keys() {
+    let full_path = root_path.join(rel_path);
+    if full_path.join(".git").exists() {
+      let canonical = full_path.canonicalize().unwrap_or(full_path);
+      if seen.insert(canonical.clone()) {
+        repos.push(canonical);
+      }
     }
   }
   Ok(repos)
@@ -116,6 +191,8 @@ fn get_repo_status(repo_path: &Path, remote: &str) -> Result<RepoStatus> {
     active_branches,
     uncommitted_count,
     last_fetch_unix,
+    workspace_tags: Vec::new(),
+    missing: false,
   })
 }
 
@@ -189,26 +266,34 @@ fn has_out_of_sync_branch(status: &RepoStatus) -> bool {
 
 fn format_repo_line(status: &RepoStatus, max_name_len: usize) -> String {
   let mut details = Vec::new();
-  if status.uncommitted_count > 0 {
-    details.push(format!("{} files", status.uncommitted_count));
-  }
-  let branch_indicators = format_branch_indicators(&status.branch_state, &status.active_branches);
-  if !branch_indicators.is_empty() {
-    details.push(branch_indicators);
-  }
-  if status.uncommitted_count == 0 && !has_out_of_sync_branch(status) {
-    let mut clean_detail = SYMBOL_IN_SYNC.to_string();
-    if let Some(fetch_unix) = status.last_fetch_unix {
-      clean_detail.push_str(&format!(" {}", format_fetch_age(fetch_unix)));
+  if status.missing {
+    details.push("missing".to_string());
+  } else {
+    if status.uncommitted_count > 0 {
+      details.push(format!("{} files", status.uncommitted_count));
     }
-    details.push(clean_detail);
+    let branch_indicators = format_branch_indicators(&status.branch_state, &status.active_branches);
+    if !branch_indicators.is_empty() {
+      details.push(branch_indicators);
+    }
+    if status.uncommitted_count == 0 && !has_out_of_sync_branch(status) {
+      let mut clean_detail = SYMBOL_IN_SYNC.to_string();
+      if let Some(fetch_unix) = status.last_fetch_unix {
+        clean_detail.push_str(&format!(" {}", format_fetch_age(fetch_unix)));
+      }
+      details.push(clean_detail);
+    }
   }
-  format!(
+  let mut line = format!(
     "{:<width$}  {}",
     status.name,
     details.join(", "),
     width = max_name_len
-  )
+  );
+  if !status.workspace_tags.is_empty() {
+    line.push_str(&format!("  [{}]", status.workspace_tags.join(", ")));
+  }
+  line
 }
 
 fn format_fetch_age(fetch_unix: u64) -> String {
