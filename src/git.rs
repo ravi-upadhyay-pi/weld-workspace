@@ -67,7 +67,7 @@ pub fn find_git_repos(dir: &str) -> Result<Vec<std::path::PathBuf>> {
   let submodules = repo.submodules()?;
   for submodule in submodules {
     let full_path = repo.workdir().unwrap().join(submodule.path());
-    if full_path.exists() {
+    if full_path.join(".git").exists() {
       repos.push(full_path);
     }
   }
@@ -181,12 +181,10 @@ pub(crate) fn get_branch_status(
 }
 
 fn has_out_of_sync_branch(status: &RepoStatus) -> bool {
-  for (_, state) in &status.branch_state {
-    if !matches!(state, PushState::UpToDate) {
-      return true;
-    }
-  }
-  false
+  status
+    .branch_state
+    .values()
+    .any(|state| !matches!(state, PushState::UpToDate))
 }
 
 fn format_repo_line(status: &RepoStatus, max_name_len: usize) -> String {

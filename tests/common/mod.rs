@@ -142,6 +142,8 @@ pub fn unique_dir(tag: &str) -> PathBuf {
 #[allow(dead_code)]
 pub fn set_git_identity(cmd: &mut Command) -> &mut Command {
   cmd
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env("GIT_CONFIG_GLOBAL", "/dev/null")
     .env("GIT_AUTHOR_NAME", "wsu-test")
     .env("GIT_AUTHOR_EMAIL", "wsu-test@example.com")
     .env("GIT_COMMITTER_NAME", "wsu-test")

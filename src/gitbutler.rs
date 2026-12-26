@@ -73,7 +73,7 @@ pub fn get_active_branches(repo: &Repository) -> Vec<String> {
   let vb_path = repo.path().join("gitbutler/virtual_branches.toml");
   if let Ok(content) = fs::read_to_string(&vb_path) {
     if let Ok(vb_file) = toml::from_str::<VirtualBranchesFile>(&content) {
-      for (_, branch) in vb_file.branches {
+      for branch in vb_file.branches.into_values() {
         if branch.in_workspace == Some(true) || branch.applied == Some(true) {
           if let Some(heads) = branch.heads {
             for head in heads {

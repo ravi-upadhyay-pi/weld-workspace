@@ -17,7 +17,7 @@ mod rust;
 
 use crate::commands::{Cli, Commands};
 use crate::git::{get_submodule_name, is_in_git_repo};
-use crate::package::get_package_handler;
+use crate::package::{get_package_handlers, get_removable_handlers};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -68,14 +68,15 @@ fn handle_add(repo_name: String, user: String) -> Result<()> {
     anyhow::bail!("Directory '{}' already exists.", repo_name);
   }
   info!("➕ Adding submodule '{}'...", repo_name);
-  let sh = Shell::new()?;
+  let sh = git_shell()?;
   cmd!(sh, "gh repo clone {user}/{repo_name} {repo_name}").run()?;
   let url = format!("https://github.com/{}/{}", user, repo_name);
   cmd!(sh, "git submodule add {url} {repo_name}").run()?;
   cmd!(sh, "git submodule absorbgitdirs {repo_name}").run()?;
   cmd!(sh, "git submodule sync").run()?;
-  let package = get_package_handler(&repo_name);
-  package.add_to_workspace(&repo_name, &user)?;
+  for package in get_package_handlers(&repo_name) {
+    package.add_to_workspace(&repo_name, &user)?;
+  }
   info!("✅ Success.");
   Ok(())
 }
@@ -110,12 +111,14 @@ fn handle_create(repo_name: String, template: String, user: String, yes: bool) -
   }
   let template_path_absolute = template_path.canonicalize()?;
   fs::create_dir(&repo_name)?;
-  let ws_sh = Shell::new()?;
+  let ws_sh = git_shell()?;
   cmd!(ws_sh, "cp -r {template_path_absolute}/. {repo_name}/").run()?;
-  let package = get_package_handler(&repo_name);
-  package.set_package_name(&repo_name)?;
+  let packages = get_package_handlers(&repo_name);
+  for package in &packages {
+    package.set_package_name(&repo_name)?;
+  }
   info!("📦 Initializing local git repository...");
-  let repo_sh = Shell::new()?;
+  let repo_sh = git_shell()?;
   repo_sh.change_dir(&repo_name);
   cmd!(repo_sh, "git init -b main").run()?;
   cmd!(repo_sh, "git add .").run()?;
@@ -139,7 +142,9 @@ fn handle_create(repo_name: String, template: String, user: String, yes: bool) -
     )
     .run()?;
     cmd!(ws_sh, "git submodule sync").run()?;
-    package.add_to_workspace(&repo_name, &user)?;
+    for package in &packages {
+      package.add_to_workspace(&repo_name, &user)?;
+    }
   }
 
   info!("✅ Success.");
@@ -179,8 +184,9 @@ fn handle_delete(repo_name: String, user: String, yes: bool) -> Result<()> {
 }
 
 fn remove_submodule_from_workspace(repo_name: &str, submodule_name: &str) -> Result<()> {
-  let package = get_package_handler(repo_name);
-  package.remove_from_workspace(repo_name)?;
+  for package in get_removable_handlers(repo_name) {
+    package.remove_from_workspace(repo_name)?;
+  }
   info!("🗑️ Removing submodule '{}'...", repo_name);
   let sh = Shell::new()?;
   // Deinit and remove submodule
@@ -208,13 +214,14 @@ fn handle_rename(old_name: String, new_name: String, user: String, yes: bool) ->
     return Ok(());
   }
   if let Some(old_submodule) = submodule_name {
-    let package = get_package_handler(&old_name);
-    package.remove_from_workspace(&old_name)?;
+    for package in get_removable_handlers(&old_name) {
+      package.remove_from_workspace(&old_name)?;
+    }
     info!(
       "🔄 Moving submodule from '{}' to '{}'...",
       old_name, new_name
     );
-    let sh = Shell::new()?;
+    let sh = git_shell()?;
     cmd!(sh, "git add .gitmodules").run()?;
     cmd!(sh, "git mv {old_name} {new_name}").run()?;
     info!("🔧 Renaming internal submodule config...");
@@ -241,7 +248,10 @@ fn handle_rename(old_name: String, new_name: String, user: String, yes: bool) ->
       "git -C {new_name} remote set-url origin {new_remote_url}"
     )
     .run()?;
-    package.add_to_workspace(&new_name, &user)?;
+    for package in get_package_handlers(&new_name) {
+      package.rename_package(&old_name, &new_name)?;
+      package.add_to_workspace(&new_name, &user)?;
+    }
   } else {
     info!("☁️ Renaming remote repository...");
     github::rename_repo_remote(&old_name, &new_name, &user)?;
@@ -280,7 +290,7 @@ fn handle_init(name: String, user: String) -> Result<()> {
   }
   info!("🚀 Initializing workspace '{}'...", name);
   fs::create_dir(&name)?;
-  let sh = Shell::new()?;
+  let sh = git_shell()?;
   sh.change_dir(&name);
   cmd!(sh, "git init -b main").run()?;
   fs::write(format!("{}/README.md", name), format!("# {}\n", name))?;
@@ -294,6 +304,14 @@ fn handle_init(name: String, user: String) -> Result<()> {
   .run()?;
   info!("✅ Success.");
   Ok(())
+}
+
+/// Returns a shell configured to create Git repositories using the `files` ref backend,
+/// keeping initialized repositories compatible with `libgit2`.
+fn git_shell() -> Result<Shell> {
+  let sh = Shell::new()?;
+  sh.set_var("GIT_DEFAULT_REF_FORMAT", "files");
+  Ok(sh)
 }
 
 fn confirm_action(message: &str) -> Result<bool> {
