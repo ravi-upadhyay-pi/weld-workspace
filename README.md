@@ -1,10 +1,34 @@
 # workspace-utils
 
-A CLI tool for managing repositories in a workspace, automating GitHub operations and updating package configurations (Cargo.toml for Rust, pnpm-workspace.yaml for Node.js).
+A CLI tool (`wsu`) for composing independent Git repositories into seamless Bazel and Buck2 workspaces.
+
+## North Star
+
+`workspace-utils` (`wsu`) bridges the gap between single-package repositories and monorepos so developers get the best of both worlds without the compromises of either. It manages workspaces with native **Bazel** and **Buck2** integration: whenever a remote dependency is added to your local workspace, `wsu` wires it up using native Bazel (`local_path_override` / Bzlmod) or Buck2 cell overrides so the local checkout is used automatically; when that dependency is removed or not checked out locally, the build falls back cleanly to the remote dependency. Beyond dependency wiring, `wsu` handles the full day-to-day lifecycle of a multi-package workspace—bootstrapping workspaces, creating new packages from templates, adding or removing packages, and inspecting unified status across every repository in the workspace—with **Git** as the first-class supported VCS.
+
+### Why Neither Pure Multi-Repo Nor Pure Monorepo Is Enough
+
+- **Issues with not having a monorepo (pure multi-repo):**
+  - Cross-package refactors are slow and painful—testing a change in a shared library often requires publishing pre-releases, bumping lockfiles, or manually hacking local path overrides.
+  - No unified view of workspace health: checking branch state, uncommitted changes, or sync status across several related repos requires repetitive manual Git commands.
+  - Bootstrapping new packages and keeping build wiring consistent across independent repositories introduces constant boilerplate and drift.
+
+- **Issues with only having a monorepo (single monolithic repo):**
+  - Repository bloat: cloning, indexing, and navigating a single giant history grows slower over time, even when you only care about one or two packages.
+  - Coupled boundaries: fine-grained access control, independent release lifecycles, and open-sourcing or reusing a single package across unrelated projects become awkward.
+  - Tooling friction: noisy commit history across unrelated domains and VCS tools that struggle with giant trees or nested submodule setups.
+
+### Bridging the Gap
+
+With `wsu`, every package stays a clean, focused, standalone Git repository with its own history, visibility, and release cadence, while any subset of packages can be composed on demand into a local Bazel or Buck2 workspace. You get monorepo-grade local cross-package editing, instant rebuilds, and unified workspace status—without giving up the modularity and independence of single-package repositories.
+
+---
+
+## CLI Usage
 
 ```
 wsu
-Workspace utilities for managing repositories and automatically updating pnpm-workspace.yaml or Cargo.toml based on package type
+Workspace utilities for managing repositories and workspaces
 
 Usage: wsu <COMMAND>
 
@@ -20,13 +44,3 @@ Commands:
 Options:
   -h, --help  Print help
 ```
-
-## Package overrides
-
-When wsu adds (or removes a package) from workspace, it will detect the package type and try to handle the pacakge overrides in relevant workspace files (like Cargo.toml or pnpm-workspace.yaml). The overrides will ensure that all packages in workspace used locally added packages instead of remote ones.
-
-### pnpm
-
-For nodejs, we can run `pnpm install` from workspace root directory. This ensures that local packages get linked in workspace's node_modules and all packages use the workspace root's node_modules.
-
-The root `pnpm-workspace.yaml` is created automatically the first time a Node.js package is added to the workspace, and `add`/`create` register local packages in its `packages` list so pnpm links the local versions instead of remote ones.
