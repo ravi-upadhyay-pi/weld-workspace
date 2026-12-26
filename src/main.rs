@@ -7,6 +7,7 @@ use std::path::Path;
 use xshell::cmd;
 use xshell::Shell;
 
+mod bazel;
 mod commands;
 mod git;
 mod gitbutler;

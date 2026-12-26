@@ -206,6 +206,26 @@ pub fn write_rust_template(dir: &Path) -> PathBuf {
 }
 
 #[allow(dead_code)]
+pub fn write_bazel_template(dir: &Path, module_name: &str) -> PathBuf {
+  let tpl = dir.join(format!("bazel-template-{}", module_name));
+  fs::create_dir_all(&tpl).unwrap();
+  fs::write(
+    tpl.join("MODULE.bazel"),
+    format!(
+      "module(\n    name = \"{}\",\n    version = \"0.1.0\",\n)\n",
+      module_name
+    ),
+  )
+  .unwrap();
+  fs::write(
+    tpl.join("BUILD.bazel"),
+    "filegroup(name = \"all\", srcs = glob([\"**\"])\n)\n",
+  )
+  .unwrap();
+  tpl
+}
+
+#[allow(dead_code)]
 pub fn read_manifest(ws: &Path) -> String {
   fs::read_to_string(ws.join("pnpm-workspace.yaml")).unwrap_or_default()
 }

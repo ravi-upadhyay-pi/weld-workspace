@@ -1,5 +1,6 @@
 use anyhow::Result;
 
+use crate::bazel::Bazel;
 use crate::pnpm::Pnpm;
 use crate::rust::Rust;
 
@@ -21,7 +22,7 @@ pub trait Package: Sync {
   }
 }
 
-const HANDLERS: &[&dyn Package] = &[&Rust, &Pnpm];
+const HANDLERS: &[&dyn Package] = &[&Bazel, &Rust, &Pnpm];
 
 pub fn get_package_handlers(repo_name: &str) -> Vec<&'static dyn Package> {
   HANDLERS
