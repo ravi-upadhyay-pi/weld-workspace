@@ -1,0 +1,179 @@
+load("@rules_blood//blood:defs.bzl", "blood_binary", "blood_library", "blood_test")
+
+blood_library(
+    name = "error",
+    package_name = "wsu.error",
+    srcs = ["src/error.blood"],
+)
+
+blood_library(
+    name = "cli",
+    package_name = "wsu.cli",
+    srcs = ["src/cli.blood"],
+)
+
+blood_library(
+    name = "process",
+    package_name = "wsu.process",
+    srcs = ["src/process.blood"],
+    caps = [
+        "Env",
+        "Process",
+    ],
+    deps = [":error"],
+)
+
+blood_library(
+    name = "bazel",
+    package_name = "wsu.bazel",
+    srcs = ["src/bazel.blood"],
+    caps = ["Fs"],
+    deps = [":error"],
+)
+
+blood_library(
+    name = "buck2",
+    package_name = "wsu.buck2",
+    srcs = ["src/buck2.blood"],
+    caps = ["Fs"],
+    deps = [
+        ":bazel",
+        ":error",
+    ],
+)
+
+blood_library(
+    name = "github",
+    package_name = "wsu.github",
+    srcs = ["src/github.blood"],
+    caps = [
+        "Env",
+        "Process",
+    ],
+    deps = [
+        ":error",
+        ":process",
+    ],
+)
+
+blood_library(
+    name = "git",
+    package_name = "wsu.git",
+    srcs = ["src/git.blood"],
+    caps = [
+        "Clock",
+        "Env",
+        "Fs",
+        "Process",
+        "Stdio",
+    ],
+    deps = [
+        ":bazel",
+        ":buck2",
+        ":error",
+        ":process",
+    ],
+)
+
+blood_library(
+    name = "ops",
+    package_name = "wsu.ops",
+    srcs = ["src/ops.blood"],
+    caps = [
+        "Clock",
+        "Env",
+        "Fs",
+        "Process",
+        "Stdio",
+    ],
+    deps = [
+        ":bazel",
+        ":buck2",
+        ":cli",
+        ":error",
+        ":git",
+        ":github",
+        ":process",
+    ],
+)
+
+blood_binary(
+    name = "wsu",
+    entry = "wsu.main",
+    package_name = "wsu",
+    srcs = ["src/main.blood"],
+    caps = [
+        "Clock",
+        "Env",
+        "Fs",
+        "Process",
+        "Stdio",
+    ],
+    deps = [
+        ":cli",
+        ":error",
+        ":ops",
+        ":process",
+    ],
+)
+
+blood_test(
+    name = "bazel_test",
+    size = "small",
+    package_name = "wsu.bazel_tests",
+    srcs = ["src/bazel_tests.blood"],
+    caps = [
+        "Env",
+        "Fs",
+    ],
+    deps = [
+        ":bazel",
+        ":error",
+    ],
+)
+
+blood_test(
+    name = "buck2_test",
+    size = "small",
+    package_name = "wsu.buck2_tests",
+    srcs = ["src/buck2_tests.blood"],
+    caps = [
+        "Env",
+        "Fs",
+    ],
+    deps = [
+        ":buck2",
+        ":error",
+    ],
+)
+
+blood_test(
+    name = "cli_test",
+    size = "small",
+    package_name = "wsu.cli_tests",
+    srcs = ["src/cli_tests.blood"],
+    deps = [":cli"],
+)
+
+blood_test(
+    name = "integration_test",
+    size = "small",
+    package_name = "wsu.integration_tests",
+    srcs = ["src/integration_tests.blood"],
+    caps = [
+        "Clock",
+        "Env",
+        "Fs",
+        "Process",
+        "Stdio",
+    ],
+    deps = [
+        ":bazel",
+        ":buck2",
+        ":cli",
+        ":error",
+        ":git",
+        ":ops",
+        ":process",
+    ],
+)

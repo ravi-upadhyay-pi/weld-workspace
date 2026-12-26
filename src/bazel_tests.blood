@@ -1,0 +1,148 @@
+namespace wsu.bazel_tests
+
+test "parse_module_metadata multiline extracts name and version" {
+    let content = "\n# Header comment\nmodule(\n    name = \"shared_lib\",\n    version = '1.2.3',\n    compatibility_level = 1,\n)\n"
+    let .Some(meta) = wsu.bazel.parse_module_metadata(content) else {
+        assert false
+        return
+    }
+    assert meta.name == "shared_lib"
+    assert meta.version == .Some("1.2.3")
+}
+
+test "parse_top_level_calls ignores comments raw strings and triple quotes" {
+    let content = "# local_path_override(module_name = \"commented\", path = \"c\")\nmodule(name = \"ws\")\n\n_DOC = \"\"\"\nlocal_path_override(module_name = \"in_doc\", path = \"d\")\n\"\"\"\n_RAW = r\"local_path_override(module_name = 'raw', path = 'r')\"\n\nlocal_path_override(\n    module_name = \"real_lib\",\n    path = \"real-lib\",\n)\n"
+    let calls = wsu.bazel.parse_top_level_calls(content)
+    assert calls.len() == 2
+    assert calls[0].func == "module"
+    assert calls[0].arg_value("name") == .Some("ws")
+    assert calls[1].func == "local_path_override"
+    assert calls[1].arg_value("module_name") == .Some("real_lib")
+    assert calls[1].arg_value("path") == .Some("real-lib")
+}
+
+test "update_module_name preserves other fields comments and quote style" {
+    let content = "# Package\nmodule(\n    name = \"template\",\n    version = \"0.1.0\",\n)\n"
+    let updated = wsu.bazel.update_module_name_in_content(content, "my_pkg")
+    assert updated == "# Package\nmodule(\n    name = \"my_pkg\",\n    version = \"0.1.0\",\n)\n"
+
+    let single_quoted = "module(name = 'old', version = '0.2.0')\n"
+    assert wsu.bazel.update_module_name_in_content(single_quoted, "new_pkg") == "module(name = 'new_pkg', version = '0.2.0')\n"
+
+    let no_name = "module(version = \"0.1.0\")\n"
+    assert wsu.bazel.update_module_name_in_content(no_name, "added_pkg") == "module(name = \"added_pkg\", version = \"0.1.0\")\n"
+
+    let no_call = "bazel_dep(name = \"rules_cc\", version = \"0.1.0\")\n"
+    assert wsu.bazel.update_module_name_in_content(no_call, "fresh") == "module(name = \"fresh\")\n\nbazel_dep(name = \"rules_cc\", version = \"0.1.0\")\n"
+}
+
+test "add and remove preserves existing bazel_dep for remote fallback" {
+    let initial = "module(name = \"ws\")\n\nbazel_dep(name = \"shared_lib\", version = \"1.0.0\")\n"
+    let meta = wsu.bazel.ModuleMeta { name: "shared_lib", version: .Some("1.0.0") }
+
+    let added = wsu.bazel.add_override_to_content(initial, meta, "shared-lib")
+    assert std.text.count(added, "bazel_dep") == 1
+    assert added.contains("local_path_override(")
+    assert added.contains("module_name = \"shared_lib\"")
+    assert added.contains("path = \"shared-lib\"")
+
+    let removed = wsu.bazel.remove_override_from_content(added, "shared-lib", Set.new())
+    assert removed == initial
+}
+
+test "add and remove disables and restores remote git_override" {
+    let initial = "module(name = \"ws\")\n\nbazel_dep(name = \"shared_lib\", version = \"1.0.0\")\ngit_override(\n    module_name = \"shared_lib\",\n    remote = \"https://github.com/org/shared-lib.git\",\n    commit = \"deadbeef\",\n)\n"
+    let meta = wsu.bazel.ModuleMeta { name: "shared_lib", version: .Some("1.0.0") }
+
+    let added = wsu.bazel.add_override_to_content(initial, meta, "shared-lib")
+    let calls = wsu.bazel.parse_top_level_calls(added)
+    assert calls.len() == 3
+    assert calls[0].func == "module"
+    assert calls[1].func == "bazel_dep"
+    assert calls[2].func == "local_path_override"
+
+    let removed = wsu.bazel.remove_override_from_content(added, "shared-lib", Set.new())
+    assert removed == initial
+}
+
+test "add and remove disables and restores archive single_version and multiple_version overrides" {
+    let archive = "module(name = \"ws\")\n\nbazel_dep(name = \"arc_lib\", version = \"1.0.0\")\narchive_override(\n    module_name = \"arc_lib\",\n    urls = [\"https://example.com/arc.tar.gz\"],\n)\n"
+    let arc_meta = wsu.bazel.ModuleMeta { name: "arc_lib", version: .Some("1.0.0") }
+    let arc_added = wsu.bazel.add_override_to_content(archive, arc_meta, "arc-lib")
+    assert arc_added.contains("# archive_override(")
+    assert wsu.bazel.remove_override_from_content(arc_added, "arc-lib", Set.new()) == archive
+
+    let single = "module(name = \"ws\")\n\nbazel_dep(name = \"sv_lib\", version = \"1.0.0\")\nsingle_version_override(\n    module_name = \"sv_lib\",\n    version = \"1.0.1\",\n)\n"
+    let sv_meta = wsu.bazel.ModuleMeta { name: "sv_lib", version: .Some("1.0.0") }
+    let sv_added = wsu.bazel.add_override_to_content(single, sv_meta, "sv-lib")
+    assert sv_added.contains("# single_version_override(")
+    assert wsu.bazel.remove_override_from_content(sv_added, "sv-lib", Set.new()) == single
+
+    let multi = "module(name = \"ws\")\n\nbazel_dep(name = \"mv_lib\", version = \"2.0.0\")\nmultiple_version_override(\n    module_name = \"mv_lib\",\n    versions = [\"1.0.0\", \"2.0.0\"],\n)\n"
+    let mv_meta = wsu.bazel.ModuleMeta { name: "mv_lib", version: .Some("2.0.0") }
+    let mv_added = wsu.bazel.add_override_to_content(multi, mv_meta, "mv-lib")
+    assert mv_added.contains("# multiple_version_override(")
+    assert wsu.bazel.remove_override_from_content(mv_added, "mv-lib", Set.new()) == multi
+}
+
+test "add_override is idempotent and manages multiple siblings cleanly" {
+    let initial = "module(name = \"ws\")\n"
+    let core = wsu.bazel.ModuleMeta { name: "core", version: .Some("0.1.0") }
+    let util = wsu.bazel.ModuleMeta { name: "util", version: .None }
+
+    let once = wsu.bazel.add_override_to_content(initial, core, "core")
+    let twice = wsu.bazel.add_override_to_content(once, core, "core")
+    assert once == twice
+
+    let both = wsu.bazel.add_override_to_content(once, util, "util")
+    let overrides = wsu.bazel.parse_workspace_overrides(both)
+    assert overrides.len() == 2
+
+    let only_util = wsu.bazel.remove_override_from_content(both, "core", Set.new())
+    assert !only_util.contains("core")
+    assert only_util.contains("module_name = \"util\"")
+    assert only_util.contains("# wsu:start")
+
+    let clean = wsu.bazel.remove_override_from_content(only_util, "util", Set.new())
+    assert clean == initial
+}
+
+test "sanitize_module_name and normalize_rel_path handle edge cases" {
+    assert wsu.bazel.sanitize_module_name("MyLib") == "mylib"
+    assert wsu.bazel.sanitize_module_name("my-lib_v2") == "my-lib_v2"
+    assert wsu.bazel.sanitize_module_name("123-bad!") == "bad"
+    assert wsu.bazel.sanitize_module_name("___") == "workspace"
+
+    assert wsu.bazel.normalize_rel_path("./foo/") == "foo"
+    assert wsu.bazel.normalize_rel_path("././a/b//") == "a/b"
+    assert wsu.bazel.normalize_rel_path(".") == "."
+    assert wsu.bazel.normalize_rel_path("  pkg  ") == "pkg"
+}
+
+test "filesystem add rename and remove preserve custom module names" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-bazel-fs-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let pkg_dir = std.path.join(root, "core-repo")
+        std.sys.Fs.make_dir_all(pkg_dir)?
+        std.sys.write_text(
+            std.path.join(pkg_dir, "MODULE.bazel"),
+            "module(name = \"acme_core\", version = \"0.2.0\")\n",
+        )?
+        assert wsu.bazel.is_repo(root, "core-repo")
+        let outcome = wsu.bazel.add_to_workspace(root, "core-repo")?
+        assert outcome.module_name == "acme_core"
+        assert outcome.created_root
+        assert wsu.bazel.has_workspace_entry(root, "core-repo")
+
+        // Renaming directory preserves custom module name `acme_core`.
+        std.sys.Fs.rename(pkg_dir, std.path.join(root, "acme-core-repo"))?
+        wsu.bazel.rename_package(root, "core-repo", "acme-core-repo")?
+        let renamed_pkg = std.sys.Fs.read_text(std.path.join(std.path.join(root, "acme-core-repo"), "MODULE.bazel"))?
+        assert renamed_pkg.contains("name = \"acme_core\"")
+
+        let _ = wsu.bazel.remove_from_workspace(root, "core-repo")?
+        assert !wsu.bazel.has_workspace_entry(root, "core-repo")
+    }
+}

@@ -1,0 +1,16 @@
+module(
+    name = "workspace_utils",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rules_blood", version = "0.1.0")
+git_override(
+    module_name = "rules_blood",
+    commit = "1f4c2be06abda5bb4c8dab247b1d884a90572d16",
+    remote = "https://github.com/ravi-upadhyay-pi/rules-blood.git",
+)
+
+blood = use_extension("@rules_blood//blood:extensions.bzl", "blood")
+blood.toolchain(version = "0.0.22")
+use_repo(blood, "blood_toolchains")
+register_toolchains("@blood_toolchains//:all")

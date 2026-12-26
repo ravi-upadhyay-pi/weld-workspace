@@ -1,0 +1,171 @@
+namespace wsu.process
+
+/// An environment variable override applied to spawned subprocesses.
+@derive(Eq, Show)
+pub struct EnvVar {
+    pub key: str
+    pub value: str
+}
+
+/// Execution context for running `git` and `gh` subprocesses in a target directory.
+pub struct ExecEnv {
+    pub cwd: str
+    pub extra_env: Vec<EnvVar>
+    pub path_prefix: Option<str>
+    pub bin_overrides: Vec<EnvVar>
+}
+
+/// Result of running an external command with captured stdout and stderr.
+@derive(Eq, Show)
+pub struct RunResult {
+    pub ok: bool
+    pub exit_code: u8
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Default execution environment using the current process working directory and environment.
+pub fn ExecEnv.default() -> ExecEnv {
+    ExecEnv { cwd: "", extra_env: [], path_prefix: .None, bin_overrides: [] }
+}
+
+/// Creates an execution environment rooted at `cwd`.
+pub fn ExecEnv.in_dir(cwd: str) -> ExecEnv {
+    ExecEnv { cwd: cwd.clone(), extra_env: [], path_prefix: .None, bin_overrides: [] }
+}
+
+/// Clones an execution environment with a different working directory.
+pub fn ExecEnv.with_cwd(e: ExecEnv, cwd: str) -> ExecEnv {
+    let copied: Vec<EnvVar> = []
+    for entry in e.extra_env {
+        copied.push(EnvVar { key: entry.key.clone(), value: entry.value.clone() })
+    }
+    let copied_bins: Vec<EnvVar> = []
+    for entry in e.bin_overrides {
+        copied_bins.push(EnvVar { key: entry.key.clone(), value: entry.value.clone() })
+    }
+    let prefix: Option<str> = match e.path_prefix {
+        .Some(p) => .Some(p.clone())
+        .None => .None
+    }
+    ExecEnv {
+        cwd: cwd.clone()
+        extra_env: move copied
+        path_prefix: move prefix
+        bin_overrides: move copied_bins
+    }
+}
+
+/// Returns an execution environment pointed at a subdirectory relative to `e.cwd`.
+pub fn ExecEnv.with_subdir(e: ExecEnv, sub: str) -> ExecEnv {
+    let next_cwd = if e.cwd.is_empty() { sub.clone() } else { std.path.join(e.cwd, sub) }
+    e.with_cwd(next_cwd)
+}
+
+/// Resolves a relative path against `e.cwd` (or returns `rel` unchanged if absolute or `cwd` is empty).
+pub fn ExecEnv.path(e: ExecEnv, rel: str) -> str {
+    if e.cwd.is_empty() {
+        return rel.clone()
+    }
+    std.path.join(e.cwd, rel)
+}
+
+priv fn build_env(exec: ExecEnv, force_files_ref: bool) -> Option<Vec<str>> needs { std.sys.Env } {
+    if !force_files_ref && exec.extra_env.is_empty() && exec.path_prefix is .None {
+        return .None
+    }
+    let env_map: Map<str, str> = Map.new()
+    for pair in std.sys.Env.vars() {
+        env_map.insert(pair.0.clone(), pair.1.clone())
+    }
+    if force_files_ref {
+        env_map.insert("GIT_DEFAULT_REF_FORMAT", "files")
+    }
+    for entry in exec.extra_env {
+        env_map.insert(entry.key.clone(), entry.value.clone())
+    }
+    if exec.path_prefix is .Some(prefix) {
+        let updated_path = match env_map.get_view("PATH") {
+            .Some(existing) if !existing.is_empty() => "$prefix:$existing"
+            _ => prefix.clone()
+        }
+        env_map.insert("PATH", move updated_path)
+    }
+    let entries: Vec<str> = []
+    for k in env_map.keys_view() {
+        if env_map.get_view(k) is .Some(v) {
+            entries.push("$k=$v")
+        }
+    }
+    .Some(move entries)
+}
+
+priv fn exit_status_info(exit: std.sys.Exit) -> (bool, u8) {
+    match exit {
+        .Code { code } => (code == 0, code)
+        .Signal { number } => {
+            let code = if number < 128 { 128 + number } else { 255 }
+            (false, code)
+        }
+        .Unknown => (false, 1)
+    }
+}
+
+priv fn resolve_program(exec: ExecEnv, program: str) -> str {
+    for entry in exec.bin_overrides {
+        if entry.key == program {
+            return entry.value.clone()
+        }
+    }
+    program.clone()
+}
+
+/// Runs `program` with `args` via `std.sys.run_bytes` and returns its exit status and captured streams.
+pub fn run_cmd(
+    exec: ExecEnv,
+    program: str,
+    args: Vec<str>,
+    git_files_ref: bool,
+) -> RunResult needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+    let resolved = resolve_program(exec, program)
+    let cmd = std.sys.Command {
+        program: move resolved
+        args: args.clone()
+        cwd: exec.cwd.clone()
+        env: build_env(exec, git_files_ref)
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+    let out = try {
+        std.sys.run_bytes(cmd, 0)?
+    } catch {
+        e => fail wsu.error.from_io("failed to execute '$program'", e)
+    }
+    let (ok, exit_code) = exit_status_info(out.status)
+    let stdout = std.text.from_utf8_lossy(out.stdout.view_of())
+    let stderr = std.text.from_utf8_lossy(out.stderr.view_of())
+    RunResult { ok, exit_code, stdout: move stdout, stderr: move stderr }
+}
+
+/// Runs `program` with `args` and fails with a descriptive `WsuError` if the exit status is non-zero.
+pub fn run_checked(
+    exec: ExecEnv,
+    program: str,
+    args: Vec<str>,
+    git_files_ref: bool,
+) -> RunResult needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+    let res = run_cmd(exec, program, args, git_files_ref)?
+    if !res.ok {
+        let detail = res.stderr.trim()
+        let fallback = res.stdout.trim()
+        let reason = if !detail.is_empty() { detail } else { fallback }
+        let joined_args = std.text.join(args, " ")
+        let cmd_desc = if joined_args.is_empty() { program.clone() } else { "$program $joined_args" }
+        if reason.is_empty() {
+            fail wsu.error.msg("command failed (exit ${res.exit_code}): $cmd_desc")
+        }
+        fail wsu.error.msg("command failed ($cmd_desc): $reason")
+    }
+    res
+}

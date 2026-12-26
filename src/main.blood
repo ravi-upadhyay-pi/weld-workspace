@@ -1,0 +1,31 @@
+namespace wsu
+
+/// Runs the `wsu` CLI against `args` in `exec` and returns the process exit status.
+pub fn run(
+    exec: wsu.process.ExecEnv,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cmd = try {
+        wsu.cli.parse_args(args)?
+    } catch {
+        wsu.cli.ParseError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            return 2
+        }
+    }
+    try {
+        wsu.ops.execute(exec, cmd)?
+        0
+    } catch {
+        wsu.error.WsuError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            1
+        }
+    }
+}
+
+/// Binary entry point for `wsu`.
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    run(wsu.process.ExecEnv.default(), args)
+}

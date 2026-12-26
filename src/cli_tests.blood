@@ -1,0 +1,67 @@
+namespace wsu.cli_tests
+
+test "no arguments defaults to status origin" {
+    let cmd = wsu.cli.parse_args([])?
+    assert cmd == wsu.cli.Command.Status { remote: "origin" }
+}
+
+test "parses all subcommands and flag styles" {
+    assert wsu.cli.parse_args(["status"])? == wsu.cli.Command.Status { remote: "origin" }
+    assert wsu.cli.parse_args(["status", "-r", "upstream"])? == wsu.cli.Command.Status { remote: "upstream" }
+    assert wsu.cli.parse_args(["status", "--remote=fork"])? == wsu.cli.Command.Status { remote: "fork" }
+
+    assert wsu.cli.parse_args(["init", "ws", "--user", "alice"])? == wsu.cli.Command.Init { name: "ws", user: "alice" }
+    assert wsu.cli.parse_args(["init", "-u=alice", "ws"])? == wsu.cli.Command.Init { name: "ws", user: "alice" }
+
+    assert wsu.cli.parse_args(["add", "my-lib", "-u", "alice"])? == wsu.cli.Command.Add { repo_name: "my-lib", user: "alice" }
+
+    assert wsu.cli.parse_args(["create", "pkg", "/tmp/tpl", "--user", "alice", "--yes"])?
+        == wsu.cli.Command.Create { repo_name: "pkg", template: "/tmp/tpl", user: "alice", yes: true }
+    assert wsu.cli.parse_args(["create", "pkg", "--template", "/tmp/tpl", "-u", "alice"])?
+        == wsu.cli.Command.Create { repo_name: "pkg", template: "/tmp/tpl", user: "alice", yes: false }
+    assert wsu.cli.parse_args(["create", "pkg", "-t=/tmp/tpl", "--user=alice", "-y"])?
+        == wsu.cli.Command.Create { repo_name: "pkg", template: "/tmp/tpl", user: "alice", yes: true }
+
+    assert wsu.cli.parse_args(["remove", "pkg"])? == wsu.cli.Command.Remove { repo_name: "pkg" }
+    assert wsu.cli.parse_args(["delete", "pkg", "-u", "alice", "-y"])?
+        == wsu.cli.Command.Delete { repo_name: "pkg", user: "alice", yes: true }
+    assert wsu.cli.parse_args(["rename", "old", "new", "--user", "alice", "--yes"])?
+        == wsu.cli.Command.Rename { old_name: "old", new_name: "new", user: "alice", yes: true }
+}
+
+test "help and version flags work globally and per subcommand" {
+    assert wsu.cli.parse_args(["--help"])? == wsu.cli.Command.Help { topic: .None }
+    assert wsu.cli.parse_args(["-h"])? == wsu.cli.Command.Help { topic: .None }
+    assert wsu.cli.parse_args(["help"])? == wsu.cli.Command.Help { topic: .None }
+    assert wsu.cli.parse_args(["help", "status"])? == wsu.cli.Command.Help { topic: .Some("status") }
+    assert wsu.cli.parse_args(["create", "--help"])? == wsu.cli.Command.Help { topic: .Some("create") }
+    assert wsu.cli.parse_args(["-V"])? == wsu.cli.Command.Version
+    assert wsu.cli.parse_args(["--version"])? == wsu.cli.Command.Version
+
+    let root = wsu.cli.help_text(.None)
+    assert root.contains("Bazel")
+    assert root.contains("Buck2")
+    assert !root.contains("Cargo")
+    assert !root.contains("pnpm")
+    assert !root.contains("gitbutler")
+
+    let st_help = wsu.cli.help_text(.Some("status"))
+    assert st_help.contains("Legend: A: ahead, B: behind, D: diverged, S: synced, N: new, *: active branch")
+}
+
+test "invalid arguments produce ParseError" {
+    let r1 = try wsu.cli.parse_args(["unknown"])
+    assert r1.is_err()
+
+    let r2 = try wsu.cli.parse_args(["add", "pkg"])
+    assert r2.is_err()
+
+    let r3 = try wsu.cli.parse_args(["create", "pkg", "-u", "alice"])
+    assert r3.is_err()
+
+    let r4 = try wsu.cli.parse_args(["status", "--remote"])
+    assert r4.is_err()
+
+    let r5 = try wsu.cli.parse_args(["help", "nonexistent"])
+    assert r5.is_err()
+}

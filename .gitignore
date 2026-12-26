@@ -1,1 +1,5 @@
-target
+.blood/
+bazel-*
+buck-out/
+MODULE.bazel.lock
+/wsu

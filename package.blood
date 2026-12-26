@@ -1,0 +1,6 @@
+Package {
+    name: "wsu"
+    entry: "wsu.main"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+}

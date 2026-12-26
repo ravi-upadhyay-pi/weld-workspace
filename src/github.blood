@@ -1,0 +1,52 @@
+namespace wsu.github
+
+/// Clones `<user>/<repo_name>` into `<repo_name>` via `gh repo clone`.
+pub fn clone_repo(
+    exec: wsu.process.ExecEnv,
+    user: str,
+    repo_name: str,
+) needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+    let args: Vec<str> = ["repo", "clone", "$user/$repo_name", repo_name.clone()]
+    let _ = wsu.process.run_checked(exec, "gh", args, true)?
+}
+
+/// Creates a private remote repository from the current directory and pushes it via `gh repo create`.
+pub fn create_repo(
+    exec: wsu.process.ExecEnv,
+    user: str,
+    repo_name: str,
+) needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+    let args: Vec<str> = ["repo", "create", "$user/$repo_name", "--private", "--source", ".", "--push"]
+    let _ = wsu.process.run_checked(exec, "gh", args, true)?
+}
+
+/// Deletes `<user>/<repo_name>` on GitHub via `gh repo delete`.
+pub fn delete_repo(
+    exec: wsu.process.ExecEnv,
+    repo_name: str,
+    user: str,
+) needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+    let args: Vec<str> = ["repo", "delete", "$user/$repo_name", "--yes"]
+    let _ = wsu.process.run_checked(exec, "gh", args, false)?
+}
+
+/// Renames the remote repository for a checked-out repo located at `new_name`.
+pub fn rename_repo_local(
+    exec: wsu.process.ExecEnv,
+    new_name: str,
+) needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+    let repo_exec = exec.with_subdir(new_name)
+    let args: Vec<str> = ["repo", "rename", new_name.clone(), "--yes"]
+    let _ = wsu.process.run_checked(repo_exec, "gh", args, false)?
+}
+
+/// Renames a remote repository directly without a local checkout.
+pub fn rename_repo_remote(
+    exec: wsu.process.ExecEnv,
+    old_name: str,
+    new_name: str,
+    user: str,
+) needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+    let args: Vec<str> = ["repo", "rename", "-R", "$user/$old_name", new_name.clone(), "--yes"]
+    let _ = wsu.process.run_checked(exec, "gh", args, false)?
+}

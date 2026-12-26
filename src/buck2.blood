@@ -1,0 +1,622 @@
+namespace wsu.buck2
+
+priv const BUCKCONFIG: str = ".buckconfig"
+priv const BUCKROOT: str = ".buckroot"
+priv const REPOSITORIES_SECTION: str = "repositories"
+priv const CELLS_SECTION: str = "cells"
+priv const EXTERNAL_CELLS_SECTION: str = "external_cells"
+priv const WSU_LOCAL_PREFIX: str = "# wsu:local:"
+priv const WSU_ORIGINAL_PREFIX: str = "# wsu:original:"
+priv const WSU_REMOTE_CELL_PREFIX: str = "# wsu:remote-cell:"
+
+/// A local cell override configured in the workspace root `.buckconfig`.
+@derive(Eq, Show)
+pub struct Buck2Override {
+    pub cell_name: str
+    pub path: str
+    pub managed: bool
+}
+
+/// Summary returned when wiring a Buck2 cell into the workspace root `.buckconfig`.
+@derive(Eq, Show)
+pub struct AddOutcome {
+    pub cell_name: str
+    pub created_root: bool
+}
+
+priv fn join_root(root: str, rel: str) -> str {
+    if root.is_empty() {
+        return rel.clone()
+    }
+    std.path.join(root, rel)
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}
+
+priv fn read_text_checked(path: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail wsu.error.msg("failed to read '$p': ${kind.message()}")
+        std.Malformed { .. } => fail wsu.error.msg("invalid UTF-8 in '$path'")
+    }
+}
+
+priv fn write_text_checked(path: str, text: str) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        e => fail wsu.error.from_io("failed to write '$path'", e)
+    }
+}
+
+/// Returns true when `<root>/<repo_name>` contains `.buckconfig`, `.buckroot`, `BUCK`, or `BUCK.v2`.
+pub fn is_repo(root: str, repo_name: str) -> bool needs { std.sys.Fs } {
+    let base = join_root(root, repo_name)
+    path_exists(std.path.join(base, BUCKCONFIG))
+        || path_exists(std.path.join(base, BUCKROOT))
+        || path_exists(std.path.join(base, "BUCK"))
+        || path_exists(std.path.join(base, "BUCK.v2"))
+}
+
+/// Returns local cell overrides configured in `<root>/.buckconfig`.
+pub fn workspace_overrides(root: str) -> Vec<Buck2Override> needs { std.sys.Fs } {
+    let .Some(content) = read_text_opt(join_root(root, BUCKCONFIG)) else {
+        return []
+    }
+    parse_workspace_overrides(content)
+}
+
+/// Returns true when `<root>/.buckconfig` has a cell entry pointing to `repo_name`.
+pub fn has_workspace_entry(root: str, repo_name: str) -> bool needs { std.sys.Fs } {
+    let target = wsu.bazel.normalize_rel_path(repo_name)
+    for entry in workspace_overrides(root) {
+        if wsu.bazel.normalize_rel_path(entry.path) == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Wires `<repo_name>` into `<root>/.buckconfig` (and creates `.buckroot` when initializing).
+pub fn add_to_workspace(
+    root: str,
+    repo_name: str,
+) -> AddOutcome needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    if !is_repo(root, repo_name) {
+        fail wsu.error.msg("Package '$repo_name' does not have Buck2 configuration files")
+    }
+    let cell_name = read_package_cell_name(root, repo_name)
+    let root_cfg = join_root(root, BUCKCONFIG)
+    let workspace_missing = !path_exists(root_cfg)
+    let content = read_or_init_workspace_buckconfig(root)?
+    let updated = add_override_to_content(content, cell_name, repo_name)
+    write_text_checked(root_cfg, updated)?
+    if workspace_missing {
+        let root_marker = join_root(root, BUCKROOT)
+        if !path_exists(root_marker) {
+            write_text_checked(root_marker, "")?
+        }
+    }
+    AddOutcome { cell_name: move cell_name, created_root: workspace_missing }
+}
+
+/// Removes local cell overrides for `repo_name` from `<root>/.buckconfig` and restores remote cells.
+pub fn remove_from_workspace(
+    root: str,
+    repo_name: str,
+) -> bool needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let root_cfg = join_root(root, BUCKCONFIG)
+    if !path_exists(root_cfg) {
+        return false
+    }
+    let target_cells: Set<str> = Set.new()
+    let pkg_cfg = std.path.join(join_root(root, repo_name), BUCKCONFIG)
+    if read_text_opt(pkg_cfg) is .Some(pkg_content) {
+        if parse_self_cell_name(pkg_content) is .Some(cell) {
+            let _ = target_cells.insert(move cell)
+        }
+    }
+    let content = read_text_checked(root_cfg)?
+    let updated = remove_override_from_content(content, repo_name, target_cells)
+    write_text_checked(root_cfg, updated)?
+    true
+}
+
+/// Updates the self-referential `<cell> = .` entry inside `<root>/<package_name>/.buckconfig`.
+pub fn set_package_name(
+    root: str,
+    package_name: str,
+) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let cfg_path = std.path.join(join_root(root, package_name), BUCKCONFIG)
+    if !path_exists(cfg_path) {
+        return
+    }
+    let content = read_text_checked(cfg_path)?
+    let updated = rename_self_cell_in_content(content, package_name)
+    write_text_checked(cfg_path, updated)?
+}
+
+/// Renames the self-referential cell in `<root>/<new_name>/.buckconfig` only if it matched `old_name`.
+pub fn rename_package(
+    root: str,
+    old_name: str,
+    new_name: str,
+) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let cfg_path = std.path.join(join_root(root, new_name), BUCKCONFIG)
+    if !path_exists(cfg_path) {
+        return
+    }
+    let content = read_text_checked(cfg_path)?
+    if parse_self_cell_name(content) is .Some(cell) {
+        if cell == old_name {
+            set_package_name(root, new_name)?
+        }
+    }
+}
+
+priv fn read_or_init_workspace_buckconfig(root: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let root_cfg = join_root(root, BUCKCONFIG)
+    if !path_exists(root_cfg) {
+        return default_workspace_buckconfig()
+    }
+    let content = read_text_checked(root_cfg)?
+    if content.trim().is_empty() {
+        return default_workspace_buckconfig()
+    }
+    content
+}
+
+priv fn default_workspace_buckconfig() -> str {
+    "[$REPOSITORIES_SECTION]\nroot = .\n"
+}
+
+priv fn read_package_cell_name(root: str, repo_name: str) -> str needs { std.sys.Fs } {
+    let cfg_path = std.path.join(join_root(root, repo_name), BUCKCONFIG)
+    if read_text_opt(cfg_path) is .Some(content) {
+        if parse_self_cell_name(content) is .Some(cell) {
+            return cell
+        }
+    }
+    repo_name.clone()
+}
+
+/// Extracts the non-`root` cell key pointing to `.` inside `[repositories]` or `[cells]`.
+pub fn parse_self_cell_name(content: str) -> Option<str> {
+    let section = ""
+    for line in content.lines() {
+        if parse_section_header(line) is .Some(header) {
+            section = move header
+            continue
+        }
+        if !is_repo_section(section) {
+            continue
+        }
+        if parse_key_value(line) is .Some(pair) {
+            if pair.0 != "root" && wsu.bazel.normalize_rel_path(pair.1) == "." {
+                return .Some(pair.0.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Rewrites the non-`root` `<cell> = .` entry in `[repositories]` or `[cells]` to `<new_cell> = .`.
+pub fn rename_self_cell_in_content(content: str, new_cell: str) -> str {
+    let section = ""
+    let out: Vec<str> = []
+    for line in content.lines() {
+        if parse_section_header(line) is .Some(header) {
+            section = move header
+            out.push(line.clone())
+            continue
+        }
+        if is_repo_section(section) {
+            if parse_key_value(line) is .Some(pair) {
+                if pair.0 != "root" && wsu.bazel.normalize_rel_path(pair.1) == "." {
+                    out.push("$new_cell = .")
+                    continue
+                }
+            }
+        }
+        out.push(line.clone())
+    }
+    format_lines(out)
+}
+
+/// Parses active local cell overrides from `.buckconfig` content.
+pub fn parse_workspace_overrides(content: str) -> Vec<Buck2Override> {
+    let external_cells = collect_active_external_cells(content)
+    let overrides: Vec<Buck2Override> = []
+    let section = ""
+    let pending_managed_cell: Option<str> = .None
+    for line in content.lines() {
+        if parse_section_header(line) is .Some(header) {
+            section = move header
+            pending_managed_cell = .None
+            continue
+        }
+        if !is_repo_section(section) {
+            continue
+        }
+        if parse_local_marker(line) is .Some(managed_cell) {
+            pending_managed_cell = .Some(move managed_cell)
+            continue
+        }
+        if parse_key_value(line) is .Some(pair) {
+            let managed = match pending_managed_cell {
+                .Some(mc) => mc == pair.0
+                .None => false
+            }
+            pending_managed_cell = .None
+            if pair.0 == "root"
+                || wsu.bazel.normalize_rel_path(pair.1) == "."
+                || external_cells.contains(pair.0)
+            {
+                continue
+            }
+            overrides.push(Buck2Override {
+                cell_name: pair.0.clone()
+                path: pair.1.clone()
+                managed
+            })
+            continue
+        }
+        if !line.trim().is_empty() && !is_comment_line(line) {
+            pending_managed_cell = .None
+        }
+    }
+    overrides
+}
+
+/// Collects active keys declared under `[external_cells]`.
+pub fn collect_active_external_cells(content: str) -> Set<str> {
+    let cells: Set<str> = Set.new()
+    let section = ""
+    for line in content.lines() {
+        if parse_section_header(line) is .Some(header) {
+            section = move header
+            continue
+        }
+        if section == EXTERNAL_CELLS_SECTION {
+            if parse_key_value(line) is .Some(pair) {
+                let _ = cells.insert(pair.0.clone())
+            }
+        }
+    }
+    cells
+}
+
+priv struct RepoEntryTarget {
+    section: str
+    cell_name: str
+    repo_name: str
+}
+
+/// Wires `<cell_name> = <repo_name>` into `.buckconfig`, reversibly disabling any remote cell config.
+pub fn add_override_to_content(content: str, cell_name: str, repo_name: str) -> str {
+    let target_section = pick_repo_section(content)
+    let normalized = ensure_repo_section(content, target_section)
+    let target = RepoEntryTarget {
+        section: move target_section
+        cell_name: cell_name.clone()
+        repo_name: repo_name.clone()
+    }
+    let with_repo = upsert_repo_entry(normalized, target)
+    disable_external_cell(with_repo, cell_name)
+}
+
+/// Removes local overrides for `repo_name` and restores prior remote cell paths and `[external_cells]`.
+pub fn remove_override_from_content(
+    content: str,
+    repo_name: str,
+    known_cells: Set<str>,
+) -> str {
+    let norm_repo = wsu.bazel.normalize_rel_path(repo_name)
+    let target_cells: Set<str> = Set.new()
+    for c in known_cells.items_view() {
+        let _ = target_cells.insert(c.clone())
+    }
+    for entry in parse_workspace_overrides(content) {
+        if wsu.bazel.normalize_rel_path(entry.path) == norm_repo {
+            let _ = target_cells.insert(entry.cell_name.clone())
+        }
+    }
+    let without_repo = restore_or_remove_repo_entry(content, norm_repo, target_cells)
+    restore_external_cells(without_repo, target_cells)
+}
+
+priv fn pick_repo_section(content: str) -> str {
+    let has_repositories = false
+    let has_cells = false
+    for line in content.lines() {
+        if parse_section_header(line) is .Some(header) {
+            if header == REPOSITORIES_SECTION {
+                has_repositories = true
+            } else if header == CELLS_SECTION {
+                has_cells = true
+            }
+        }
+    }
+    if has_repositories || !has_cells {
+        REPOSITORIES_SECTION
+    } else {
+        CELLS_SECTION
+    }
+}
+
+priv fn ensure_repo_section(content: str, target_section: str) -> str {
+    for line in content.lines() {
+        if parse_section_header(line) is .Some(header) {
+            if header == target_section {
+                return content.clone()
+            }
+        }
+    }
+    let trimmed = content.trim_end()
+    if trimmed.is_empty() {
+        return "[$target_section]\nroot = .\n"
+    }
+    "$trimmed\n\n[$target_section]\nroot = .\n"
+}
+
+priv fn upsert_repo_entry(content: str, target: RepoEntryTarget) -> str {
+    let target_section = target.section.clone()
+    let cell_name = target.cell_name.clone()
+    let repo_name = target.repo_name.clone()
+    let lines = content.lines()
+    let out: Vec<str> = []
+    let section = ""
+    let replaced = false
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if parse_section_header(line) is .Some(header) {
+            if section == target_section && !replaced {
+                insert_managed_entry_before_trailing_blanks(mut out, cell_name, repo_name)
+                replaced = true
+            }
+            section = move header
+            out.push(move line)
+            continue
+        }
+        if section == target_section {
+            if parse_key_value(line) is .Some(pair) {
+                if pair.0 == cell_name {
+                    let has_original = has_preceding_original(out, cell_name)
+                    let has_local = if !out.is_empty() {
+                        match parse_local_marker(out[out.len() - 1]) {
+                            .Some(c) => c == cell_name
+                            .None => false
+                        }
+                    } else {
+                        false
+                    }
+                    if !has_original
+                        && wsu.bazel.normalize_rel_path(pair.1)
+                            != wsu.bazel.normalize_rel_path(repo_name)
+                    {
+                        out.push("$WSU_ORIGINAL_PREFIX$cell_name = ${pair.1}")
+                    }
+                    if !has_local {
+                        out.push("$WSU_LOCAL_PREFIX$cell_name")
+                    }
+                    out.push("$cell_name = $repo_name")
+                    replaced = true
+                    continue
+                }
+            }
+        }
+        out.push(move line)
+    }
+    if section == target_section && !replaced {
+        insert_managed_entry_before_trailing_blanks(mut out, cell_name, repo_name)
+    }
+    format_lines(out)
+}
+
+priv fn has_preceding_original(out: Vec<str>, cell_name: str) -> bool {
+    let idx = out.len()
+    while idx > 0 {
+        idx -= 1
+        let line = out[idx].clone()
+        if parse_local_marker(line) is .Some(c) {
+            if c == cell_name {
+                continue
+            }
+        }
+        if parse_original_marker(line) is .Some(pair) {
+            return pair.0 == cell_name
+        }
+        return false
+    }
+    false
+}
+
+priv fn insert_managed_entry_before_trailing_blanks(
+    mut out: Vec<str>,
+    cell_name: str,
+    repo_name: str,
+) {
+    let trailing_blanks: u64 = 0
+    while !out.is_empty() && out[out.len() - 1].trim().is_empty() {
+        let _ = out.pop() ?? ""
+        trailing_blanks += 1
+    }
+    out.push("$WSU_LOCAL_PREFIX$cell_name")
+    out.push("$cell_name = $repo_name")
+    for _ in 0..trailing_blanks {
+        out.push("")
+    }
+}
+
+priv fn disable_external_cell(content: str, cell_name: str) -> str {
+    let out: Vec<str> = []
+    let section = ""
+    for line in content.lines() {
+        if parse_section_header(line) is .Some(header) {
+            section = move header
+            out.push(line.clone())
+            continue
+        }
+        if section == EXTERNAL_CELLS_SECTION {
+            if parse_key_value(line) is .Some(pair) {
+                if pair.0 == cell_name {
+                    out.push("$WSU_REMOTE_CELL_PREFIX${pair.0} = ${pair.1}")
+                    continue
+                }
+            }
+        }
+        out.push(line.clone())
+    }
+    format_lines(out)
+}
+
+priv fn restore_or_remove_repo_entry(
+    content: str,
+    norm_repo: str,
+    target_cells: Set<str>,
+) -> str {
+    let out: Vec<str> = []
+    let section = ""
+    for line in content.lines() {
+        if parse_section_header(line) is .Some(header) {
+            section = move header
+            out.push(line.clone())
+            continue
+        }
+        if is_repo_section(section) {
+            if parse_original_marker(line) is .Some(pair) {
+                if target_cells.contains(pair.0) {
+                    out.push("${pair.0} = ${pair.1}")
+                    continue
+                }
+            }
+            if parse_local_marker(line) is .Some(cell) {
+                if target_cells.contains(cell) {
+                    continue
+                }
+            }
+            if parse_key_value(line) is .Some(pair) {
+                if target_cells.contains(pair.0)
+                    || wsu.bazel.normalize_rel_path(pair.1) == norm_repo
+                {
+                    continue
+                }
+            }
+        }
+        out.push(line.clone())
+    }
+    format_lines(out)
+}
+
+priv fn restore_external_cells(content: str, target_cells: Set<str>) -> str {
+    let out: Vec<str> = []
+    let section = ""
+    for line in content.lines() {
+        if parse_section_header(line) is .Some(header) {
+            section = move header
+            out.push(line.clone())
+            continue
+        }
+        if section == EXTERNAL_CELLS_SECTION {
+            if parse_remote_cell_marker(line) is .Some(pair) {
+                if target_cells.contains(pair.0) {
+                    out.push("${pair.0} = ${pair.1}")
+                    continue
+                }
+            }
+        }
+        out.push(line.clone())
+    }
+    format_lines(out)
+}
+
+priv fn is_repo_section(section: str) -> bool {
+    section == REPOSITORIES_SECTION || section == CELLS_SECTION
+}
+
+priv fn is_comment_line(line: str) -> bool {
+    let trimmed = line.trim_start()
+    trimmed.starts_with("#") || trimmed.starts_with(";")
+}
+
+priv fn parse_section_header(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if trimmed.len() >= 2 && trimmed.starts_with("[") && trimmed.ends_with("]") {
+        let inner = trimmed[1..(trimmed.len() - 1)].trim()
+        return .Some(move inner)
+    }
+    .None
+}
+
+priv fn parse_key_value(line: str) -> Option<(str, str)> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || is_comment_line(trimmed) || trimmed.starts_with("[") {
+        return .None
+    }
+    try {
+        let p = std.text.split_once(trimmed, "=")?
+        .Some((p.before.trim(), p.after.trim()))
+    } catch {
+        NotFound { .. } => .None
+    }
+}
+
+priv fn parse_local_marker(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if trimmed.starts_with(WSU_LOCAL_PREFIX) {
+        let rest = trimmed[WSU_LOCAL_PREFIX.len()..trimmed.len()].trim()
+        return .Some(move rest)
+    }
+    .None
+}
+
+priv fn parse_original_marker(line: str) -> Option<(str, str)> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with(WSU_ORIGINAL_PREFIX) {
+        return .None
+    }
+    let rest = trimmed[WSU_ORIGINAL_PREFIX.len()..trimmed.len()]
+    try {
+        let p = std.text.split_once(rest, "=")?
+        .Some((p.before.trim(), p.after.trim()))
+    } catch {
+        NotFound { .. } => .None
+    }
+}
+
+priv fn parse_remote_cell_marker(line: str) -> Option<(str, str)> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with(WSU_REMOTE_CELL_PREFIX) {
+        return .None
+    }
+    let rest = trimmed[WSU_REMOTE_CELL_PREFIX.len()..trimmed.len()]
+    try {
+        let p = std.text.split_once(rest, "=")?
+        .Some((p.before.trim(), p.after.trim()))
+    } catch {
+        NotFound { .. } => .None
+    }
+}
+
+priv fn format_lines(lines: Vec<str>) -> str {
+    if lines.is_empty() {
+        return ""
+    }
+    let joined = std.text.join(lines, "\n")
+    "$joined\n"
+}

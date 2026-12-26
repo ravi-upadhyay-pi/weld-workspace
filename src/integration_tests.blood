@@ -1,0 +1,587 @@
+namespace wsu.integration_tests
+
+priv const FAKE_GH_SCRIPT: str = r#"#!/usr/bin/env sh
+set -u
+LOG="${FAKE_GH_LOG:-}"
+STATE="${FAKE_GH_STATE:-}"
+
+if [ -n "$LOG" ]; then
+  printf '%s\n' "$*" >> "$LOG"
+fi
+
+case "${1:-}" in
+  repo)
+    case "${2:-}" in
+      create)
+        REPO="${3:-}"
+        if [ -n "$REPO" ]; then
+          if [ -f "$STATE" ] && grep -q -x "$REPO" "$STATE"; then
+            echo "GraphQL: Name already exists on this account" >&2
+            exit 1
+          fi
+          printf '%s\n' "$REPO" >> "$STATE"
+          STASH_DIR="$(dirname "$STATE")/stash"
+          if [ -d .git ] && command -v git >/dev/null 2>&1; then
+            mkdir -p "$STASH_DIR"
+            git clone -q . "$STASH_DIR/$REPO" 2>/dev/null || true
+          fi
+        fi
+        ;;
+      clone)
+        REPO="${3:-}"
+        DIR="${4:-}"
+        if [ -n "$REPO" ]; then
+          if [ ! -f "$STATE" ] || ! grep -q -x "$REPO" "$STATE"; then
+            echo "GraphQL: Could not resolve to a Repository" >&2
+            exit 1
+          fi
+          [ -n "$DIR" ] || DIR="$(basename "$REPO")"
+          STASH_DIR="$(dirname "$STATE")/stash"
+          if [ -d "$STASH_DIR/$REPO" ]; then
+            git clone -q "$STASH_DIR/$REPO" "$DIR"
+          else
+            git init -q -b main "$DIR"
+            (cd "$DIR" && git commit -q --allow-empty -m init)
+          fi
+        fi
+        ;;
+      delete)
+        REPO="${3:-}"
+        if [ -n "$REPO" ]; then
+          if [ ! -f "$STATE" ] || ! grep -q -x "$REPO" "$STATE"; then
+            echo "GraphQL: Could not resolve to a Repository" >&2
+            exit 1
+          fi
+          grep -v -x "$REPO" "$STATE" > "$STATE.tmp" 2>/dev/null || true
+          mv "$STATE.tmp" "$STATE"
+        fi
+        ;;
+      rename)
+        if [ "${3:-}" = "-R" ]; then
+          OLD="${4:-}"
+          NEW="${5:-}"
+          if [ -n "$OLD" ]; then
+            if [ ! -f "$STATE" ] || ! grep -q -x "$OLD" "$STATE"; then
+              echo "GraphQL: Could not resolve to a Repository" >&2
+              exit 1
+            fi
+            OWNER="${OLD%/*}"
+            FULL="${OWNER}/${NEW}"
+            grep -v -x "$OLD" "$STATE" > "$STATE.tmp" 2>/dev/null || true
+            printf '%s\n' "$FULL" >> "$STATE.tmp"
+            mv "$STATE.tmp" "$STATE"
+          fi
+        fi
+        ;;
+    esac
+    ;;
+esac
+exit 0
+"#
+
+priv struct FakeGh {
+    root: str
+    bin_dir: str
+    gh_bin: str
+    log_file: str
+    state_file: str
+}
+
+priv fn setup_fake_gh(base: str) -> FakeGh needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, wsu.error.WsuError } {
+    let root = std.path.join(base, "_fakegh")
+    let bin_dir = std.path.join(root, "bin")
+    std.sys.Fs.make_dir_all(bin_dir)?
+    let log_file = std.path.join(root, "gh.log")
+    let state_file = std.path.join(root, "gh-state")
+    let script = std.path.join(bin_dir, "gh")
+    std.sys.write_text(script, FAKE_GH_SCRIPT)?
+    let _ = wsu.process.run_checked(wsu.process.ExecEnv.default(), "chmod", ["+x", script.clone()], false)?
+    FakeGh {
+        root: move root
+        bin_dir: move bin_dir
+        gh_bin: move script
+        log_file: move log_file
+        state_file: move state_file
+    }
+}
+
+priv fn fake_gh_log(fake: FakeGh) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(fake.log_file)? {
+        return ""
+    }
+    std.sys.Fs.read_text(fake.log_file)?
+}
+
+priv fn fake_gh_has_repo(fake: FakeGh, full_name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(fake.state_file)? {
+        return false
+    }
+    let text = std.sys.Fs.read_text(fake.state_file)?
+    for line in text.lines() {
+        if line == full_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn test_exec(workdir: str, fake: FakeGh) -> wsu.process.ExecEnv {
+    let extra: Vec<wsu.process.EnvVar> = [
+        wsu.process.EnvVar { key: "FAKE_GH_LOG", value: fake.log_file.clone() }
+        wsu.process.EnvVar { key: "FAKE_GH_STATE", value: fake.state_file.clone() }
+        wsu.process.EnvVar { key: "GIT_CONFIG_NOSYSTEM", value: "1" }
+        wsu.process.EnvVar { key: "GIT_CONFIG_GLOBAL", value: "/dev/null" }
+        wsu.process.EnvVar { key: "GIT_AUTHOR_NAME", value: "wsu-test" }
+        wsu.process.EnvVar { key: "GIT_AUTHOR_EMAIL", value: "wsu-test@example.com" }
+        wsu.process.EnvVar { key: "GIT_COMMITTER_NAME", value: "wsu-test" }
+        wsu.process.EnvVar { key: "GIT_COMMITTER_EMAIL", value: "wsu-test@example.com" }
+    ]
+    wsu.process.ExecEnv {
+        cwd: workdir.clone()
+        extra_env: move extra
+        path_prefix: .Some(fake.bin_dir.clone())
+        bin_overrides: [wsu.process.EnvVar { key: "gh", value: fake.gh_bin.clone() }]
+    }
+}
+
+priv fn run_wsu_ok(
+    workdir: str,
+    fake: FakeGh,
+    args: Vec<str>,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { wsu.cli.ParseError, std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let cmd = wsu.cli.parse_args(args)?
+        try {
+            wsu.ops.execute(test_exec(workdir, fake), cmd)?
+        } catch {
+            wsu.error.WsuError { message } => {
+                std.r#test.fail_msg("run_wsu_ok failed: $message")
+                return ""
+            }
+        }
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+priv fn run_wsu_err(
+    workdir: str,
+    fake: FakeGh,
+    args: Vec<str>,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.cli.ParseError } {
+    provide { std.sys.Stdio.Capture } {
+        let cmd = wsu.cli.parse_args(args)?
+        try {
+            wsu.ops.execute(test_exec(workdir, fake), cmd)?
+            ""
+        } catch {
+            wsu.error.WsuError { message } => message
+        }
+    }
+}
+
+priv fn run_git(
+    workdir: str,
+    fake: FakeGh,
+    args: Vec<str>,
+) -> str needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+    let res = wsu.process.run_checked(test_exec(workdir, fake), "git", args, true)?
+    res.stdout
+}
+
+priv fn write_bazel_template(base: str, module_name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tpl = std.path.join(base, "bazel-template-$module_name")
+    std.sys.Fs.make_dir_all(tpl)?
+    std.sys.write_text(
+        std.path.join(tpl, "MODULE.bazel"),
+        "module(\n    name = \"$module_name\",\n    version = \"0.1.0\",\n)\n",
+    )?
+    std.sys.write_text(
+        std.path.join(tpl, "BUILD.bazel"),
+        "filegroup(name = \"all\", srcs = glob([\"**\"])\n)\n",
+    )?
+    tpl
+}
+
+priv fn write_buck2_template(base: str, cell_name: Option<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tag = cell_name ?? "plain"
+    let tpl = std.path.join(base, "buck2-template-$tag")
+    std.sys.Fs.make_dir_all(tpl)?
+    let cfg = match cell_name {
+        .Some(cell) => "[repositories]\nroot = .\n$cell = .\n"
+        .None => "[repositories]\nroot = .\n"
+    }
+    std.sys.write_text(std.path.join(tpl, ".buckconfig"), cfg)?
+    std.sys.write_text(std.path.join(tpl, ".buckroot"), "")?
+    std.sys.write_text(std.path.join(tpl, "BUCK"), "filegroup(name = \"all\", srcs = [])\n")?
+    tpl
+}
+
+test "init creates workspace and remote and refuses inside git repo or existing dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-init-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_gh(base)?
+
+        let _ = run_wsu_ok(base, fake, ["init", "ws", "--user", "testuser"])?
+        let ws = std.path.join(base, "ws")
+        assert std.sys.Fs.exists(std.path.join(ws, "README.md"))?
+        assert fake_gh_log(fake)?.contains("repo create testuser/ws --private --source . --push")
+        assert fake_gh_has_repo(fake, "testuser/ws")?
+        assert run_git(ws, fake, ["log", "--oneline"])?.contains("Initial workspace commit")
+
+        let err_inside = run_wsu_err(ws, fake, ["init", "ws2", "--user", "testuser"])?
+        assert err_inside.contains("outside of a git repository")
+
+        let err_exists = run_wsu_err(base, fake, ["init", "ws", "--user", "testuser"])?
+        assert err_exists.contains("already exists")
+    }
+}
+
+test "bazel create wires root MODULE.bazel and sets module name" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-bazel-create-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_gh(base)?
+
+        let _ = run_wsu_ok(base, fake, ["init", "ws", "--user", "testuser"])?
+        let ws = std.path.join(base, "ws")
+        let tpl = write_bazel_template(base, "template")?
+
+        let _ = run_wsu_ok(ws, fake, ["create", "shared-lib", tpl.clone(), "--user", "testuser", "--yes"])?
+
+        let pkg_mod = std.sys.Fs.read_text(std.path.join(std.path.join(ws, "shared-lib"), "MODULE.bazel"))?
+        assert pkg_mod.contains("name = \"shared-lib\"")
+
+        let root_mod = std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))?
+        assert root_mod.contains("module(name = \"ws\")")
+        assert root_mod.contains("bazel_dep(name = \"shared-lib\", version = \"0.1.0\")")
+        assert root_mod.contains("local_path_override(\n    module_name = \"shared-lib\",\n    path = \"shared-lib\",\n)")
+        assert std.sys.Fs.exists(std.path.join(std.path.join(ws, ".git/modules"), "shared-lib"))?
+
+        // Standalone create outside git repo sets package name without root MODULE.bazel.
+        let standalone_base = std.path.join(base, "standalone")
+        std.sys.Fs.make_dir_all(standalone_base)?
+        let _ = run_wsu_ok(
+            standalone_base,
+            fake,
+            ["create", "my_lib", "--template", tpl, "--user", "testuser", "--yes"],
+        )?
+        assert !std.sys.Fs.exists(std.path.join(standalone_base, "MODULE.bazel"))?
+        let solo_mod = std.sys.Fs.read_text(std.path.join(std.path.join(standalone_base, "my_lib"), "MODULE.bazel"))?
+        assert solo_mod.contains("name = \"my_lib\"")
+    }
+}
+
+test "bazel add uses declared module name and falls back cleanly on remove" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-bazel-add-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_gh(base)?
+
+        let seed = std.path.join(base, "seed")
+        let tpl = write_bazel_template(seed, "shared_lib")?
+        let _ = run_wsu_ok(base, fake, ["create", "shared-lib", tpl, "--user", "testuser", "--yes"])?
+
+        // Update remote stash to simulate existing remote repo with custom module name `shared_lib`.
+        let stash_repo = std.path.join(fake.root, "stash/testuser/shared-lib")
+        std.sys.write_text(
+            std.path.join(stash_repo, "MODULE.bazel"),
+            "module(\n    name = \"shared_lib\",\n    version = \"1.2.3\",\n)\n",
+        )?
+        let _ = run_git(stash_repo, fake, ["add", "MODULE.bazel"])?
+        let _ = run_git(stash_repo, fake, ["commit", "-m", "Set module name"])?
+
+        let _ = run_wsu_ok(base, fake, ["init", "ws", "--user", "testuser"])?
+        let ws = std.path.join(base, "ws")
+        let initial_root = "module(name = \"ws\", version = \"0.1.0\")\n\nbazel_dep(name = \"shared_lib\", version = \"1.2.3\")\ngit_override(\n    module_name = \"shared_lib\",\n    remote = \"https://github.com/testuser/shared-lib.git\",\n    commit = \"abc1234\",\n)\n"
+        std.sys.write_text(std.path.join(ws, "MODULE.bazel"), initial_root)?
+
+        let _ = run_wsu_ok(ws, fake, ["add", "shared-lib", "--user", "testuser"])?
+        let after_add = std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))?
+        assert std.text.count(after_add, "bazel_dep") == 1
+        assert after_add.contains("module_name = \"shared_lib\"")
+        assert after_add.contains("path = \"shared-lib\"")
+        assert after_add.contains("# git_override(")
+        assert run_git(std.path.join(ws, "shared-lib"), fake, ["status", "--porcelain"])?.trim().is_empty()
+
+        let log_before = fake_gh_log(fake)?
+        let _ = run_wsu_ok(ws, fake, ["remove", "shared-lib"])?
+        let after_remove = std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))?
+        assert after_remove == initial_root
+        assert !std.sys.Fs.exists(std.path.join(ws, "shared-lib"))?
+        assert fake_gh_log(fake)? == log_before
+        assert fake_gh_has_repo(fake, "testuser/shared-lib")?
+    }
+}
+
+test "bazel delete rename custom module name and missing dir cleanup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-bazel-life-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_gh(base)?
+
+        let _ = run_wsu_ok(base, fake, ["init", "ws", "--user", "testuser"])?
+        let ws = std.path.join(base, "ws")
+        let tpl = write_bazel_template(base, "template")?
+        let _ = run_wsu_ok(ws, fake, ["create", "pkg-a", tpl.clone(), "--user", "testuser", "--yes"])?
+        let _ = run_wsu_ok(ws, fake, ["create", "pkg-b", tpl.clone(), "--user", "testuser", "--yes"])?
+
+        // Delete pkg-a keeps pkg-b.
+        let _ = run_wsu_ok(ws, fake, ["delete", "pkg-a", "--user", "testuser", "--yes"])?
+        let after_del = std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))?
+        assert !after_del.contains("pkg-a")
+        assert after_del.contains("module_name = \"pkg-b\"")
+        assert !fake_gh_has_repo(fake, "testuser/pkg-a")?
+
+        // Rename pkg-b -> pkg-b2 updates module name, override, and gitmodules.
+        let _ = run_wsu_ok(ws, fake, ["rename", "pkg-b", "pkg-b2", "--user", "testuser", "--yes"])?
+        let after_ren = std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))?
+        assert !after_ren.contains("\"pkg-b\"")
+        assert after_ren.contains("module_name = \"pkg-b2\"")
+        assert after_ren.contains("path = \"pkg-b2\"")
+        let pkg_b2_mod = std.sys.Fs.read_text(std.path.join(std.path.join(ws, "pkg-b2"), "MODULE.bazel"))?
+        assert pkg_b2_mod.contains("name = \"pkg-b2\"")
+        assert run_git(ws, fake, ["config", "-f", ".gitmodules", "submodule.pkg-b2.url"])?.trim()
+            == "https://github.com/testuser/pkg-b2"
+
+        // Custom module name preserved across rename.
+        let _ = run_wsu_ok(base, fake, ["create", "core-repo", tpl.clone(), "--user", "testuser", "--yes"])?
+        let stash_core = std.path.join(fake.root, "stash/testuser/core-repo")
+        std.sys.write_text(
+            std.path.join(stash_core, "MODULE.bazel"),
+            "module(name = \"acme_core\", version = \"0.2.0\")\n",
+        )?
+        let _ = run_git(stash_core, fake, ["add", "MODULE.bazel"])?
+        let _ = run_git(stash_core, fake, ["commit", "-m", "Custom module name"])?
+        let _ = run_wsu_ok(ws, fake, ["add", "core-repo", "--user", "testuser"])?
+        let _ = run_wsu_ok(ws, fake, ["rename", "core-repo", "acme-core-repo", "--user", "testuser", "--yes"])?
+        let after_custom = std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))?
+        assert after_custom.contains("module_name = \"acme_core\"")
+        assert after_custom.contains("path = \"acme-core-repo\"")
+        assert !after_custom.contains("path = \"core-repo\"")
+
+        // Remove cleans override even when local dir was already deleted.
+        std.sys.Fs.remove_tree(std.path.join(ws, "pkg-b2"))?
+        let _ = run_wsu_ok(ws, fake, ["remove", "pkg-b2"])?
+        let final_mod = std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))?
+        assert !final_mod.contains("pkg-b2")
+    }
+}
+
+test "buck2 create add remove fallback rename and delete" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-buck2-e2e-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_gh(base)?
+
+        // Prepare remote repo with custom cell name `shared_lib`.
+        let seed = std.path.join(base, "seed")
+        let seed_tpl = write_buck2_template(seed, .Some("shared_lib"))?
+        let _ = run_wsu_ok(base, fake, ["create", "shared-lib", seed_tpl, "--user", "testuser", "--yes"])?
+        let stash_repo = std.path.join(fake.root, "stash/testuser/shared-lib")
+        std.sys.write_text(
+            std.path.join(stash_repo, ".buckconfig"),
+            "[repositories]\nroot = .\nshared_lib = .\n",
+        )?
+        let _ = run_git(stash_repo, fake, ["add", ".buckconfig"])?
+        let _ = run_git(stash_repo, fake, ["commit", "-m", "Set custom cell"])?
+
+        let _ = run_wsu_ok(base, fake, ["init", "ws", "--user", "testuser"])?
+        let ws = std.path.join(base, "ws")
+        let initial_root = "[repositories]\nroot = .\nprelude = prelude\nshared_lib = external/shared_lib\n\n[external_cells]\nshared_lib = git\n\n[external_cell_shared_lib]\ngit_origin = https://github.com/testuser/shared-lib.git\ncommit_hash = deadbeef\n"
+        std.sys.write_text(std.path.join(ws, ".buckconfig"), initial_root)?
+
+        let _ = run_wsu_ok(ws, fake, ["add", "shared-lib", "--user", "testuser"])?
+        let after_add = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
+        assert after_add.contains("shared_lib = shared-lib\n")
+        assert after_add.contains("# wsu:remote-cell:shared_lib = git\n")
+        assert run_git(std.path.join(ws, "shared-lib"), fake, ["status", "--porcelain"])?.trim().is_empty()
+
+        let _ = run_wsu_ok(ws, fake, ["remove", "shared-lib"])?
+        let after_remove = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
+        assert after_remove == initial_root
+        assert !std.sys.Fs.exists(std.path.join(ws, "shared-lib"))?
+
+        // Create, rename, delete, and missing-dir remove on a fresh Buck2 workspace.
+        let ws2_base = std.path.join(base, "ws2-host")
+        std.sys.Fs.make_dir_all(ws2_base)?
+        let _ = run_wsu_ok(ws2_base, fake, ["init", "ws2", "--user", "testuser"])?
+        let ws2 = std.path.join(ws2_base, "ws2")
+        let tpl = write_buck2_template(base, .Some("template"))?
+        let _ = run_wsu_ok(ws2, fake, ["create", "cell-a", tpl.clone(), "--user", "testuser", "--yes"])?
+        let _ = run_wsu_ok(ws2, fake, ["create", "cell-b", tpl, "--user", "testuser", "--yes"])?
+        assert std.sys.Fs.exists(std.path.join(ws2, ".buckroot"))?
+        assert std.sys.Fs.read_text(std.path.join(std.path.join(ws2, "cell-a"), ".buckconfig"))?.contains("cell-a = .")
+
+        let _ = run_wsu_ok(ws2, fake, ["rename", "cell-a", "cell-a2", "--user", "testuser", "--yes"])?
+        let after_ren = std.sys.Fs.read_text(std.path.join(ws2, ".buckconfig"))?
+        assert !after_ren.contains("cell-a =")
+        assert after_ren.contains("cell-a2 = cell-a2")
+        assert after_ren.contains("cell-b = cell-b")
+
+        let _ = run_wsu_ok(ws2, fake, ["delete", "cell-b", "--user", "testuser", "--yes"])?
+        let after_del = std.sys.Fs.read_text(std.path.join(ws2, ".buckconfig"))?
+        assert !after_del.contains("cell-b")
+        assert after_del.contains("cell-a2 = cell-a2")
+
+        std.sys.Fs.remove_tree(std.path.join(ws2, "cell-a2"))?
+        let _ = run_wsu_ok(ws2, fake, ["remove", "cell-a2"])?
+        let after_missing = std.sys.Fs.read_text(std.path.join(ws2, ".buckconfig"))?
+        assert !after_missing.contains("cell-a2")
+    }
+}
+
+test "polyglot bazel and buck2 repo wires both and reports overrides and missing state in status" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-polyglot-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_gh(base)?
+
+        let _ = run_wsu_ok(base, fake, ["init", "ws", "--user", "testuser"])?
+        let ws = std.path.join(base, "ws")
+        let tpl = std.path.join(base, "polyglot-tpl")
+        std.sys.Fs.make_dir_all(tpl)?
+        std.sys.write_text(
+            std.path.join(tpl, "MODULE.bazel"),
+            "module(name = \"template\", version = \"0.1.0\")\n",
+        )?
+        std.sys.write_text(std.path.join(tpl, "BUILD.bazel"), "")?
+        std.sys.write_text(
+            std.path.join(tpl, ".buckconfig"),
+            "[repositories]\nroot = .\ntemplate = .\n",
+        )?
+        std.sys.write_text(std.path.join(tpl, "BUCK"), "")?
+
+        let _ = run_wsu_ok(ws, fake, ["create", "dual-lib", tpl, "--user", "testuser", "--yes"])?
+        assert std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))?.contains("module_name = \"dual-lib\"")
+        assert std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?.contains("dual-lib = dual-lib")
+
+        let log_before = fake_gh_log(fake)?
+        // Default no-arg invocation runs status and does not call gh.
+        let status_out = run_wsu_ok(ws, fake, [])?
+        assert fake_gh_log(fake)? == log_before
+        assert status_out.contains("ws")
+        assert status_out.contains("dual-lib")
+        assert status_out.contains("[bazel:dual-lib, buck2:dual-lib]")
+        assert status_out.contains("N *main")
+        assert !status_out.contains("A: ahead")
+
+        // Deleting local directory without `wsu remove` flags missing override.
+        std.sys.Fs.remove_tree(std.path.join(ws, "dual-lib"))?
+        let missing_out = run_wsu_ok(ws, fake, ["status"])?
+        assert missing_out.contains("dual-lib")
+        assert missing_out.contains("missing")
+        assert missing_out.contains("[bazel:dual-lib, buck2:dual-lib]")
+
+        // `wsu remove` clears both Bazel and Buck2 overrides.
+        let _ = run_wsu_ok(ws, fake, ["remove", "dual-lib"])?
+        let after_out = run_wsu_ok(ws, fake, ["status"])?
+        assert !after_out.contains("dual-lib")
+    }
+}
+
+test "status reports synced ahead behind diverged dirty and detached states" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-status-git-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_gh(base)?
+
+        // Create a bare remote and clone a local workspace from it.
+        let bare = std.path.join(base, "origin.git")
+        std.sys.Fs.make_dir_all(bare)?
+        let _ = run_git(bare, fake, ["init", "--bare", "-b", "main"])?
+
+        let ws = std.path.join(base, "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        let _ = run_git(ws, fake, ["init", "-b", "main"])?
+        std.sys.write_text(std.path.join(ws, "a.txt"), "one\n")?
+        let _ = run_git(ws, fake, ["add", "."])?
+        let _ = run_git(ws, fake, ["commit", "-m", "c1"])?
+        let _ = run_git(ws, fake, ["remote", "add", "origin", bare.clone()])?
+        let _ = run_git(ws, fake, ["push", "-u", "origin", "main"])?
+
+        // In sync with remote.
+        let synced = run_wsu_ok(ws, fake, ["status"])?
+        assert synced.contains("*main, S")
+
+        // Ahead of remote.
+        std.sys.write_text(std.path.join(ws, "a.txt"), "two\n")?
+        let _ = run_git(ws, fake, ["add", "."])?
+        let _ = run_git(ws, fake, ["commit", "-m", "c2"])?
+        let ahead = run_wsu_ok(ws, fake, ["status"])?
+        assert ahead.contains("A *main")
+
+        // Behind remote (create a second clone that pushes, then reset ws back).
+        let _ = run_git(ws, fake, ["push", "origin", "main"])?
+        let _ = run_git(ws, fake, ["reset", "--hard", "HEAD~1"])?
+        let behind = run_wsu_ok(ws, fake, ["status"])?
+        assert behind.contains("B *main")
+
+        // Diverged from remote.
+        std.sys.write_text(std.path.join(ws, "b.txt"), "diverge\n")?
+        let _ = run_git(ws, fake, ["add", "."])?
+        let _ = run_git(ws, fake, ["commit", "-m", "c-div"])?
+        let diverged = run_wsu_ok(ws, fake, ["status"])?
+        assert diverged.contains("D *main")
+
+        // Dirty file count.
+        std.sys.write_text(std.path.join(ws, "dirty.txt"), "untracked\n")?
+        let dirty = run_wsu_ok(ws, fake, ["status"])?
+        assert dirty.contains("1 files")
+
+        // Detached HEAD.
+        let _ = run_git(ws, fake, ["checkout", "--detach", "HEAD"])?
+        let detached = run_wsu_ok(ws, fake, ["status"])?
+        assert detached.contains("*HEAD(")
+    }
+}
+
+test "error cases remote-only operations and confirmation prompt" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-edge-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_gh(base)?
+
+        let _ = run_wsu_ok(base, fake, ["init", "ws", "--user", "testuser"])?
+        let ws = std.path.join(base, "ws")
+        let tpl = write_bazel_template(base, "template")?
+
+        // Confirmation prompt declining cancels create without creating dir or remote.
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("n\n")
+            let cmd = wsu.cli.parse_args(["create", "cancelled", tpl.clone(), "--user", "testuser"])?
+            wsu.ops.execute(test_exec(ws, fake), cmd)?
+        }
+        assert !std.sys.Fs.exists(std.path.join(ws, "cancelled"))?
+        assert !fake_gh_has_repo(fake, "testuser/cancelled")?
+
+        // Remote-only create -> rename -> delete when not added to workspace.
+        let _ = run_wsu_ok(base, fake, ["create", "solo", tpl.clone(), "--user", "testuser", "--yes"])?
+        let _ = run_wsu_ok(ws, fake, ["rename", "solo", "solo2", "--user", "testuser", "--yes"])?
+        assert fake_gh_log(fake)?.contains("repo rename -R testuser/solo solo2 --yes")
+        assert fake_gh_has_repo(fake, "testuser/solo2")?
+        let _ = run_wsu_ok(ws, fake, ["delete", "solo2", "--user", "testuser", "--yes"])?
+        assert !fake_gh_has_repo(fake, "testuser/solo2")?
+        assert !std.sys.Fs.exists(std.path.join(ws, "MODULE.bazel"))?
+
+        // Failures: missing submodule, existing dir on add, missing remote on add/delete/rename.
+        assert run_wsu_err(ws, fake, ["remove", "ghost"])?.contains("Submodule not found")
+
+        std.sys.Fs.create_dir(std.path.join(ws, "occupied"))?
+        let log_before = fake_gh_log(fake)?
+        assert run_wsu_err(ws, fake, ["add", "occupied", "--user", "testuser"])?.contains("already exists")
+        assert fake_gh_log(fake)? == log_before
+
+        assert run_wsu_err(ws, fake, ["add", "ghost-remote", "--user", "testuser"])?.contains("Could not resolve")
+        assert run_wsu_err(ws, fake, ["delete", "ghost-remote", "--user", "testuser", "--yes"])?.contains("Could not resolve")
+        assert run_wsu_err(ws, fake, ["rename", "ghost-remote", "ghost2", "--user", "testuser", "--yes"])?.contains("Could not resolve")
+    }
+}

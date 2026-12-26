@@ -1,0 +1,98 @@
+namespace wsu.buck2_tests
+
+test "add and remove preserves remote cell and external_cells fallback" {
+    let initial = "[repositories]\nroot = .\nprelude = prelude\nmy_lib = external/my_lib\n\n[external_cells]\nmy_lib = git\n\n[external_cell_my_lib]\ngit_origin = https://github.com/org/my-lib.git\ncommit_hash = deadbeef\n"
+
+    let added = wsu.buck2.add_override_to_content(initial, "my_lib", "my-lib")
+    assert added.contains("my_lib = my-lib\n")
+    assert added.contains("# wsu:original:my_lib = external/my_lib\n")
+    assert added.contains("# wsu:remote-cell:my_lib = git\n")
+    assert wsu.buck2.collect_active_external_cells(added).is_empty()
+
+    let overrides = wsu.buck2.parse_workspace_overrides(added)
+    assert overrides.len() == 2
+    assert overrides[0].cell_name == "prelude"
+    assert !overrides[0].managed
+    assert overrides[1].cell_name == "my_lib"
+    assert overrides[1].path == "my-lib"
+    assert overrides[1].managed
+
+    let removed = wsu.buck2.remove_override_from_content(added, "my-lib", Set.new())
+    assert removed == initial
+}
+
+test "add and remove without prior entry restores clean repositories section" {
+    let initial = "[repositories]\nroot = .\n"
+
+    let added = wsu.buck2.add_override_to_content(initial, "pkg", "pkg")
+    assert added.contains("# wsu:local:pkg\npkg = pkg\n")
+
+    let removed = wsu.buck2.remove_override_from_content(added, "pkg", Set.new())
+    assert removed == initial
+}
+
+test "add_override is idempotent" {
+    let initial = "[repositories]\nroot = .\nmy_lib = vendor/my_lib\n"
+
+    let once = wsu.buck2.add_override_to_content(initial, "my_lib", "my-lib")
+    let twice = wsu.buck2.add_override_to_content(once, "my_lib", "my-lib")
+
+    assert once == twice
+}
+
+test "parse_self_cell and rename updates non-root entry" {
+    let content = "[repositories]\nroot = .\ntemplate = .\nprelude = prelude\n"
+
+    assert wsu.buck2.parse_self_cell_name(content) == .Some("template")
+    let renamed = wsu.buck2.rename_self_cell_in_content(content, "my_pkg")
+    assert renamed == "[repositories]\nroot = .\nmy_pkg = .\nprelude = prelude\n"
+}
+
+test "existing cells section is reused instead of adding repositories" {
+    let initial = "[cells]\nroot = .\n"
+
+    let added = wsu.buck2.add_override_to_content(initial, "lib_a", "lib-a")
+    assert !added.contains("[repositories]")
+    assert added.contains("lib_a = lib-a\n")
+
+    let removed = wsu.buck2.remove_override_from_content(added, "lib-a", Set.new())
+    assert removed == initial
+}
+
+test "preserves comments and trailing blanks between sections" {
+    let initial = "; workspace config\n[repositories]\nroot = .\n\n[build]\nexecution_platforms = //:platforms\n"
+    let added = wsu.buck2.add_override_to_content(initial, "mod_a", "mod-a")
+    assert added == "; workspace config\n[repositories]\nroot = .\n# wsu:local:mod_a\nmod_a = mod-a\n\n[build]\nexecution_platforms = //:platforms\n"
+
+    let removed = wsu.buck2.remove_override_from_content(added, "mod-a", Set.new())
+    assert removed == initial
+}
+
+test "filesystem add creates buckroot and rename preserves custom cell name" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-buck2-fs-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let pkg_dir = std.path.join(root, "core-repo")
+        std.sys.Fs.make_dir_all(pkg_dir)?
+        std.sys.write_text(
+            std.path.join(pkg_dir, ".buckconfig"),
+            "[repositories]\nroot = .\nacme_core = .\n",
+        )?
+        assert wsu.buck2.is_repo(root, "core-repo")
+        let outcome = wsu.buck2.add_to_workspace(root, "core-repo")?
+        assert outcome.cell_name == "acme_core"
+        assert outcome.created_root
+        assert std.sys.Fs.exists(std.path.join(root, ".buckroot"))?
+        assert wsu.buck2.has_workspace_entry(root, "core-repo")
+
+        // Custom cell name is preserved on rename.
+        std.sys.Fs.rename(pkg_dir, std.path.join(root, "acme-core-repo"))?
+        wsu.buck2.rename_package(root, "core-repo", "acme-core-repo")?
+        let pkg_cfg = std.sys.Fs.read_text(std.path.join(std.path.join(root, "acme-core-repo"), ".buckconfig"))?
+        assert pkg_cfg.contains("acme_core = .")
+
+        let _ = wsu.buck2.remove_from_workspace(root, "core-repo")?
+        assert !wsu.buck2.has_workspace_entry(root, "core-repo")
+    }
+}

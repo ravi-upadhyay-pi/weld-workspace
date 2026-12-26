@@ -24,35 +24,65 @@ With `wsu`, every package stays a clean, focused, standalone Git repository with
 
 ---
 
+## Building & Testing
+
+`wsu` is written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.22`) with zero external runtime dependencies beyond `git` and `gh` (GitHub CLI).
+
+### With Blood CLI
+
+```sh
+blood check
+blood lint
+blood test
+blood build -o wsu
+```
+
+### With Bazel (`rules_blood`)
+
+```sh
+bazel test //...
+bazel build //:wsu
+```
+
 ## CLI Usage
 
 ```
 wsu
-Workspace utilities for managing repositories and workspaces (Bazel, Buck2, Cargo, pnpm)
+Workspace utilities for managing Git repositories in Bazel and Buck2 workspaces
 
 Usage: wsu [COMMAND]
 
 Commands:
   add     Clone an existing repository and update workspace
-  create  Create a new repository from template path and update workspace
+  create  Create a new repository from a template path and update workspace
   delete  Delete a repository from remote (and from workspace if it's added)
   rename  Rename a repository (from workspace and remote, or just remote)
-  remove  Remove a repository from workspace (rm -rf only)
+  remove  Remove a repository from workspace (submodule and overrides only)
   status  Show status of all git repos in workspace
   init    Initialize a new workspace
   help    Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help  Print help
+  -h, --help     Print help
+  -V, --version  Print version
 ```
 
 Running `wsu` with no subcommand defaults to `wsu status`.
 
+### Command Details
+
+- `wsu init <name> -u <user>` — Initialize a new workspace directory with Git and create its remote GitHub repo.
+- `wsu add <repo_name> -u <user>` — Clone an existing repo as a Git submodule and wire Bazel/Buck2 local overrides.
+- `wsu create <repo_name> <template> -u <user> [-y]` (also supports `--template <path>`) — Create a new repo from a template directory, initialize Git + remote repo, and wire it into the workspace if run inside one.
+- `wsu remove <repo_name>` — Remove a local submodule checkout and restore remote Bazel/Buck2 fallback overrides without touching the remote repo.
+- `wsu delete <repo_name> -u <user> [-y]` — Remove from workspace (if present) and delete the remote repository via `gh`.
+- `wsu rename <old_name> <new_name> -u <user> [-y]` — Rename locally (if present) and remotely via `gh`, updating `.gitmodules`, module/cell metadata, and workspace overrides.
+- `wsu status [-r <remote>]` — Report Git branch/dirty/sync state across the workspace and every checked-out repository (`A`: ahead, `B`: behind, `D`: diverged, `S`: synced, `N`: new, `*`: active branch).
+
 ## Workspace Integration
 
-When a repository is added, created, renamed, or removed, `wsu` detects its build/package files (including polyglot repos with multiple manifests) and updates the workspace root configuration automatically:
+When a repository is added, created, renamed, or removed, `wsu` detects its build files (including polyglot repos with both Bazel and Buck2 manifests) and updates the workspace root configuration automatically:
 
-- **Bazel (`MODULE.bazel` / Bzlmod):** Detects `<repo>/MODULE.bazel`, wires `local_path_override(module_name = ..., path = ...)` into the workspace root `MODULE.bazel` (creating it if absent, and adding `bazel_dep` only if not already declared), and reversibly disables any conflicting remote override (`git_override`, `archive_override`, `single_version_override`, `multiple_version_override`). Removing the local checkout deletes the local override and restores the original remote dependency.
-- **Buck2 (`.buckconfig` `[repositories]`):** Detects `<repo>/.buckconfig`, `.buckroot`, `BUCK`, or `BUCK.v2`, wires `<cell> = <repo>` under `[repositories]` (or `[cells]`) in the workspace root `.buckconfig` (creating `.buckconfig` and `.buckroot` if absent), and reversibly preserves any prior remote cell path and `[external_cells]` entry so removing the local checkout falls back cleanly to the remote cell.
-- **Cargo (`Cargo.toml`) & pnpm (`pnpm-workspace.yaml`):** Continues supporting Rust workspace members/patches and pnpm workspaces alongside Bazel and Buck2.
+- **Bazel (`MODULE.bazel` / Bzlmod):** Detects `<repo>/MODULE.bazel`, wires `local_path_override(module_name = ..., path = ...)` inside a `# wsu:start` .. `# wsu:end` managed block in the workspace root `MODULE.bazel` (creating it if absent, and adding `bazel_dep` only if not already declared), and reversibly disables any conflicting remote override (`git_override`, `archive_override`, `single_version_override`, `multiple_version_override`). Removing the local checkout deletes the local override and restores the original remote dependency verbatim.
+- **Buck2 (`.buckconfig` `[repositories]` / `[cells]`):** Detects `<repo>/.buckconfig`, `.buckroot`, `BUCK`, or `BUCK.v2`, wires `<cell> = <repo>` under `[repositories]` (or `[cells]`) in the workspace root `.buckconfig` (creating `.buckconfig` and `.buckroot` if absent), and reversibly preserves any prior remote cell path (`# wsu:original:...`) and `[external_cells]` entry (`# wsu:remote-cell:...`) so removing the local checkout falls back cleanly to the remote cell.
 - **Unified Status (`wsu status`):** Reports Git branch/dirty/sync state for the workspace root and every checked-out repository, annotated with active `[bazel:<module>]` / `[buck2:<cell>]` overrides and flagging missing local checkouts.

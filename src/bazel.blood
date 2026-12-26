@@ -1,0 +1,983 @@
+namespace wsu.bazel
+
+priv const MODULE_BAZEL: str = "MODULE.bazel"
+priv const WSU_START: str = "# wsu:start"
+priv const WSU_END: str = "# wsu:end"
+priv const WSU_REMOTE_PREFIX: str = "# wsu:remote-override:"
+priv const WSU_REMOTE_END: str = "# wsu:end-remote-override"
+
+/// An active `local_path_override` declaration in a workspace root `MODULE.bazel`.
+@derive(Eq, Show)
+pub struct BazelOverride {
+    pub module_name: str
+    pub path: str
+}
+
+/// Parsed `module(name = ..., version = ...)` metadata from a package `MODULE.bazel`.
+@derive(Eq, Show)
+pub struct ModuleMeta {
+    pub name: str
+    pub version: Option<str>
+}
+
+/// Summary returned when wiring a Bazel repository into the workspace root.
+@derive(Eq, Show)
+pub struct AddOutcome {
+    pub module_name: str
+    pub created_root: bool
+}
+
+/// A parsed string keyword argument inside a top-level Starlark call.
+@derive(Eq, Show)
+pub struct KeywordArg {
+    pub name: str
+    pub value: str
+    pub literal_start: u64
+    pub literal_end: u64
+    pub quote: u8
+}
+
+/// A parsed top-level Starlark function call in `MODULE.bazel`.
+@derive(Eq, Show)
+pub struct StarlarkCall {
+    pub func: str
+    pub span_start: u64
+    pub span_end: u64
+    pub open_paren: u64
+    pub close_paren: u64
+    pub args: Vec<KeywordArg>
+}
+
+/// Looks up a keyword string argument value on a parsed Starlark call.
+pub fn StarlarkCall.arg_value(c: StarlarkCall, name: str) -> Option<str> {
+    for arg in c.args {
+        if arg.name == name {
+            return .Some(arg.value.clone())
+        }
+    }
+    .None
+}
+
+priv struct ScannedString {
+    value: str
+    quote: u8
+    next: u64
+}
+
+priv fn join_root(root: str, rel: str) -> str {
+    if root.is_empty() {
+        return rel.clone()
+    }
+    std.path.join(root, rel)
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}
+
+priv fn read_text_checked(path: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail wsu.error.msg("failed to read '$p': ${kind.message()}")
+        std.Malformed { .. } => fail wsu.error.msg("invalid UTF-8 in '$path'")
+    }
+}
+
+priv fn write_text_checked(path: str, text: str) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        e => fail wsu.error.from_io("failed to write '$path'", e)
+    }
+}
+
+/// Returns true when `<root>/<repo_name>/MODULE.bazel` exists.
+pub fn is_repo(root: str, repo_name: str) -> bool needs { std.sys.Fs } {
+    path_exists(std.path.join(join_root(root, repo_name), MODULE_BAZEL))
+}
+
+/// Returns all active `local_path_override` entries in `<root>/MODULE.bazel`.
+pub fn workspace_overrides(root: str) -> Vec<BazelOverride> needs { std.sys.Fs } {
+    let .Some(content) = read_text_opt(join_root(root, MODULE_BAZEL)) else {
+        return []
+    }
+    parse_workspace_overrides(content)
+}
+
+/// Parses all active `local_path_override` entries from `MODULE.bazel` source text.
+pub fn parse_workspace_overrides(content: str) -> Vec<BazelOverride> {
+    let out: Vec<BazelOverride> = []
+    for call in parse_top_level_calls(content) {
+        if call.func == "local_path_override" {
+            if call.arg_value("module_name") is .Some(mod_name) {
+                if call.arg_value("path") is .Some(p) {
+                    out.push(BazelOverride { module_name: move mod_name, path: move p })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns true when the workspace root `MODULE.bazel` has an override targeting `repo_name`.
+pub fn has_workspace_entry(root: str, repo_name: str) -> bool needs { std.sys.Fs } {
+    let target = normalize_rel_path(repo_name)
+    for entry in workspace_overrides(root) {
+        if normalize_rel_path(entry.path) == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Wires `<repo_name>` into `<root>/MODULE.bazel`, creating the root manifest if absent.
+pub fn add_to_workspace(
+    root: str,
+    repo_name: str,
+) -> AddOutcome needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let pkg_manifest = std.path.join(join_root(root, repo_name), MODULE_BAZEL)
+    if !path_exists(pkg_manifest) {
+        fail wsu.error.msg("Package '$repo_name' does not have a MODULE.bazel file")
+    }
+    let pkg_content = read_text_checked(pkg_manifest)?
+    let meta = match parse_module_metadata(pkg_content) {
+        .Some(m) => move m
+        .None => ModuleMeta { name: sanitize_module_name(repo_name), version: .None }
+    }
+    let root_manifest = join_root(root, MODULE_BAZEL)
+    let workspace_missing = !path_exists(root_manifest)
+    let root_content = read_or_init_workspace_module(root)?
+    let updated = add_override_to_content(root_content, meta, repo_name)
+    write_text_checked(root_manifest, updated)?
+    AddOutcome { module_name: meta.name.clone(), created_root: workspace_missing }
+}
+
+/// Removes local overrides for `repo_name` from `<root>/MODULE.bazel` and restores remote overrides.
+pub fn remove_from_workspace(
+    root: str,
+    repo_name: str,
+) -> bool needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let root_manifest = join_root(root, MODULE_BAZEL)
+    if !path_exists(root_manifest) {
+        return false
+    }
+    let pkg_manifest = std.path.join(join_root(root, repo_name), MODULE_BAZEL)
+    let target_modules: Set<str> = Set.new()
+    if read_text_opt(pkg_manifest) is .Some(pkg_content) {
+        if parse_module_metadata(pkg_content) is .Some(meta) {
+            let _ = target_modules.insert(meta.name.clone())
+        }
+    }
+    let root_content = read_text_checked(root_manifest)?
+    let updated = remove_override_from_content(root_content, repo_name, target_modules)
+    write_text_checked(root_manifest, updated)?
+    true
+}
+
+/// Sets `module(name = ...)` inside `<root>/<package_name>/MODULE.bazel`.
+pub fn set_package_name(
+    root: str,
+    package_name: str,
+) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let manifest_path = std.path.join(join_root(root, package_name), MODULE_BAZEL)
+    let content = read_text_checked(manifest_path)?
+    let module_name = sanitize_module_name(package_name)
+    let updated = update_module_name_in_content(content, module_name)
+    write_text_checked(manifest_path, updated)?
+}
+
+/// Renames `module(name = ...)` in `<root>/<new_name>/MODULE.bazel` only if it matched `old_name`.
+pub fn rename_package(
+    root: str,
+    old_name: str,
+    new_name: str,
+) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let manifest_path = std.path.join(join_root(root, new_name), MODULE_BAZEL)
+    if !path_exists(manifest_path) {
+        return
+    }
+    let content = read_text_checked(manifest_path)?
+    let .Some(meta) = parse_module_metadata(content) else {
+        return
+    }
+    if meta.name == old_name || meta.name == sanitize_module_name(old_name) {
+        set_package_name(root, new_name)?
+    }
+}
+
+priv fn read_or_init_workspace_module(root: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let root_manifest = join_root(root, MODULE_BAZEL)
+    if !path_exists(root_manifest) {
+        return default_workspace_module(root)
+    }
+    let content = read_text_checked(root_manifest)?
+    if content.trim().is_empty() {
+        return default_workspace_module(root)
+    }
+    content
+}
+
+priv fn default_workspace_module(root: str) -> str needs { std.sys.Fs } {
+    let resolved = try {
+        let target = if root.is_empty() { "." } else { root }
+        std.sys.Fs.resolve(target)?
+    } catch {
+        std.sys.IoError { .. } => root.clone()
+    }
+    let dir_name = std.path.file_name(resolved) ?? "workspace"
+    let mod_name = sanitize_module_name(dir_name)
+    "module(name = \"$mod_name\")\n"
+}
+
+/// Inserts or updates a managed `local_path_override` block in `MODULE.bazel` content.
+pub fn add_override_to_content(content: str, meta: ModuleMeta, repo_name: str) -> str {
+    let (before_raw, managed_opt, after_raw) = split_managed_block(content)
+    let before = disable_conflicting_overrides(before_raw, meta.name)
+    let after = disable_conflicting_overrides(after_raw, meta.name)
+    let has_external_dep = has_bazel_dep(before, meta.name) || has_bazel_dep(after, meta.name)
+    let target_mods: Set<str> = Set.new()
+    let _ = target_mods.insert(meta.name.clone())
+    let managed_body = managed_opt ?? ""
+    let managed_entries = strip_managed_entries(managed_body, repo_name, target_mods)
+    let snippet = format_managed_entry(meta, repo_name, !has_external_dep)
+    if !managed_entries.is_empty() {
+        managed_entries.push("\n")
+    }
+    managed_entries.push(snippet)
+    reassemble_module_bazel(before, .Some(move managed_entries), after)
+}
+
+/// Removes local overrides for `repo_name` and restores disabled remote overrides in `MODULE.bazel`.
+pub fn remove_override_from_content(
+    content: str,
+    repo_name: str,
+    known_modules: Set<str>,
+) -> str {
+    let norm_repo = normalize_rel_path(repo_name)
+    let target_modules: Set<str> = Set.new()
+    for m in known_modules.items_view() {
+        let _ = target_modules.insert(m.clone())
+    }
+    for call in parse_top_level_calls(content) {
+        if call.func == "local_path_override" {
+            if call.arg_value("path") is .Some(p) {
+                if normalize_rel_path(p) == norm_repo {
+                    if call.arg_value("module_name") is .Some(mod_name) {
+                        let _ = target_modules.insert(move mod_name)
+                    }
+                }
+            }
+        }
+    }
+    let (before_raw, managed_opt, after_raw) = split_managed_block(content)
+    let before_clean = remove_unmanaged_local_overrides(before_raw, norm_repo, target_modules)
+    let before = restore_remote_overrides(before_clean, target_modules)
+    let after_clean = remove_unmanaged_local_overrides(after_raw, norm_repo, target_modules)
+    let after = restore_remote_overrides(after_clean, target_modules)
+    let remaining_managed: Option<str> = match managed_opt {
+        .Some(body) => {
+            let stripped = strip_managed_entries(body, repo_name, target_modules)
+            if stripped.trim().is_empty() { .None } else { .Some(move stripped) }
+        }
+        .None => .None
+    }
+    reassemble_module_bazel(before, remaining_managed, after)
+}
+
+priv fn format_managed_entry(meta: ModuleMeta, repo_name: str, include_bazel_dep: bool) -> str {
+    let b = std.text.Builder.new()
+    if include_bazel_dep {
+        match meta.version {
+            .Some(ver) if !ver.is_empty() => {
+                b.push_str("bazel_dep(name = \"${meta.name}\", version = \"$ver\")\n")
+            }
+            _ => {
+                b.push_str("bazel_dep(name = \"${meta.name}\")\n")
+            }
+        }
+    }
+    b.push_str("local_path_override(\n    module_name = \"${meta.name}\",\n    path = \"$repo_name\",\n)\n")
+    b.finish()
+}
+
+priv fn has_bazel_dep(content: str, module_name: str) -> bool {
+    for call in parse_top_level_calls(content) {
+        if call.func == "bazel_dep" {
+            if call.arg_value("name") is .Some(n) {
+                if n == module_name {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_conflicting_override(func: str) -> bool {
+    func == "local_path_override"
+        || func == "git_override"
+        || func == "archive_override"
+        || func == "single_version_override"
+        || func == "multiple_version_override"
+}
+
+priv fn disable_conflicting_overrides(content: str, module_name: str) -> str {
+    let spans: Vec<(u64, u64)> = []
+    for call in parse_top_level_calls(content) {
+        if is_conflicting_override(call.func) {
+            if call.arg_value("module_name") is .Some(m) {
+                if m == module_name {
+                    spans.push((call.span_start, call.span_end))
+                }
+            }
+        }
+    }
+    if spans.is_empty() {
+        return content.clone()
+    }
+    let result = content.clone()
+    let idx = spans.len()
+    while idx > 0 {
+        idx -= 1
+        let start = spans[idx].0
+        let end = spans[idx].1
+        let raw = trim_end_newlines(result[start..end])
+        let b = std.text.Builder.new()
+        b.push_str("$WSU_REMOTE_PREFIX$module_name\n")
+        for line in raw.lines() {
+            if line.is_empty() {
+                b.push_str("#\n")
+            } else {
+                b.push_str("# $line\n")
+            }
+        }
+        b.push_str("$WSU_REMOTE_END\n")
+        result = replace_range(result, start, end, b.finish())
+    }
+    result
+}
+
+priv fn restore_remote_overrides(content: str, target_modules: Set<str>) -> str {
+    if target_modules.is_empty() {
+        return content.clone()
+    }
+    let lines = content.lines()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        let trimmed = line.trim()
+        if trimmed.starts_with(WSU_REMOTE_PREFIX) {
+            let mod_name = trimmed[WSU_REMOTE_PREFIX.len()..trimmed.len()].trim()
+            if target_modules.contains(mod_name) {
+                i += 1
+                while i < lines.len() {
+                    let inner = lines[i].clone()
+                    i += 1
+                    if inner.trim() == WSU_REMOTE_END {
+                        break
+                    }
+                    if inner.starts_with("# ") {
+                        out.push(inner[2..inner.len()].clone())
+                    } else if inner == "#" {
+                        out.push("")
+                    } else {
+                        out.push(move inner)
+                    }
+                }
+                continue
+            }
+        }
+        out.push(move line)
+        i += 1
+    }
+    join_lines(out)
+}
+
+priv fn remove_unmanaged_local_overrides(
+    content: str,
+    norm_repo: str,
+    target_modules: Set<str>,
+) -> str {
+    let spans: Vec<(u64, u64)> = []
+    for call in parse_top_level_calls(content) {
+        if call.func == "local_path_override" {
+            let path_matches = match call.arg_value("path") {
+                .Some(p) => normalize_rel_path(p) == norm_repo
+                .None => false
+            }
+            let mod_matches = match call.arg_value("module_name") {
+                .Some(m) => target_modules.contains(m)
+                .None => false
+            }
+            if path_matches || mod_matches {
+                spans.push((call.span_start, call.span_end))
+            }
+        }
+    }
+    remove_spans(content, spans)
+}
+
+priv fn strip_managed_entries(
+    managed_body: str,
+    repo_name: str,
+    target_modules: Set<str>,
+) -> str {
+    let norm_repo = normalize_rel_path(repo_name)
+    let spans: Vec<(u64, u64)> = []
+    for call in parse_top_level_calls(managed_body) {
+        let should_remove = if call.func == "local_path_override" {
+            let path_matches = match call.arg_value("path") {
+                .Some(p) => normalize_rel_path(p) == norm_repo
+                .None => false
+            }
+            let mod_matches = match call.arg_value("module_name") {
+                .Some(m) => target_modules.contains(m)
+                .None => false
+            }
+            path_matches || mod_matches
+        } else if call.func == "bazel_dep" {
+            match call.arg_value("name") {
+                .Some(n) => target_modules.contains(n)
+                .None => false
+            }
+        } else {
+            false
+        }
+        if should_remove {
+            spans.push((call.span_start, call.span_end))
+        }
+    }
+    collapse_blank_lines(remove_spans(managed_body, spans))
+}
+
+priv fn remove_spans(content: str, spans: Vec<(u64, u64)>) -> str {
+    if spans.is_empty() {
+        return content.clone()
+    }
+    let result = content.clone()
+    let idx = spans.len()
+    while idx > 0 {
+        idx -= 1
+        result = replace_range(result, spans[idx].0, spans[idx].1, "")
+    }
+    result
+}
+
+priv fn split_managed_block(content: str) -> (str, Option<str>, str) {
+    let lines = content.lines()
+    let start_idx: Option<u64> = .None
+    for i in 0..lines.len() {
+        if lines[i].trim() == WSU_START {
+            start_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(start) = start_idx else {
+        return (content.clone(), .None, "")
+    }
+    let end_idx: Option<u64> = .None
+    for i in (start + 1)..lines.len() {
+        if lines[i].trim() == WSU_END {
+            end_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(end) = end_idx else {
+        return (content.clone(), .None, "")
+    }
+    let before = join_line_slice(lines, 0, start)
+    let managed = join_line_slice(lines, start + 1, end)
+    let after = join_line_slice(lines, end + 1, lines.len())
+    (move before, .Some(move managed), move after)
+}
+
+priv fn reassemble_module_bazel(before: str, managed: Option<str>, after: str) -> str {
+    let before_trimmed = before.trim_end()
+    let after_trimmed = trim_start_newlines(after).trim_end()
+    let sections: Vec<str> = []
+    if !before_trimmed.is_empty() {
+        sections.push(move before_trimmed)
+    }
+    if managed is .Some(body) {
+        let body_trimmed = body.trim()
+        if !body_trimmed.is_empty() {
+            sections.push("$WSU_START\n$body_trimmed\n$WSU_END")
+        }
+    }
+    if !after_trimmed.is_empty() {
+        sections.push(move after_trimmed)
+    }
+    if sections.is_empty() {
+        return ""
+    }
+    let joined = std.text.join(sections, "\n\n")
+    "$joined\n"
+}
+
+priv fn join_lines(lines: Vec<str>) -> str {
+    if lines.is_empty() {
+        return ""
+    }
+    let joined = std.text.join(lines, "\n")
+    "$joined\n"
+}
+
+priv fn join_line_slice(lines: Vec<str>, from: u64, to: u64) -> str {
+    if from >= to {
+        return ""
+    }
+    let b = std.text.Builder.new()
+    for i in from..to {
+        b.push_line(lines[i])
+    }
+    b.finish()
+}
+
+priv fn collapse_blank_lines(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let out: Vec<str> = []
+    let prev_blank = false
+    for line in trimmed.lines() {
+        let is_blank = line.trim().is_empty()
+        if is_blank && prev_blank {
+            continue
+        }
+        out.push(line.clone())
+        prev_blank = is_blank
+    }
+    join_lines(out)
+}
+
+/// Updates `module(name = ...)` in `MODULE.bazel` content while preserving comments and quote style.
+pub fn update_module_name_in_content(content: str, module_name: str) -> str {
+    let calls = parse_top_level_calls(content)
+    let found_idx: Option<u64> = .None
+    for i in 0..calls.len() {
+        if calls[i].func == "module" {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        if content.trim().is_empty() {
+            return "module(name = \"$module_name\")\n"
+        }
+        return "module(name = \"$module_name\")\n\n$content"
+    }
+    for arg in calls[idx].args {
+        if arg.name == "name" {
+            let q = if arg.quote == '\'' { "'" } else { "\"" }
+            let replacement = "$q$module_name$q"
+            return replace_range(content, arg.literal_start, arg.literal_end, replacement)
+        }
+    }
+    let open_p = calls[idx].open_paren
+    let close_p = calls[idx].close_paren
+    let inner = content[(open_p + 1)..close_p]
+    let insert = if inner.trim().is_empty() {
+        "name = \"$module_name\""
+    } else {
+        "name = \"$module_name\", "
+    }
+    replace_range(content, open_p + 1, open_p + 1, insert)
+}
+
+/// Normalizes a raw name into a valid Bzlmod module name matching `[a-z]([a-z0-9._-]*[a-z0-9])?`.
+pub fn sanitize_module_name(raw: str) -> str {
+    let cleaned = std.text.Builder.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = std.text.ascii_lower(raw.byte(i))
+        if b < 128
+            && (std.text.is_ascii_lower(b)
+                || std.text.is_ascii_digit(b)
+                || b == '.'
+                || b == '_'
+                || b == '-')
+        {
+            cleaned.push_byte(b)
+        } else {
+            cleaned.push_byte('_')
+        }
+    }
+    let s = cleaned.finish()
+    let start: u64 = 0
+    while start < s.len() && !std.text.is_ascii_lower(s.byte(start)) {
+        start += 1
+    }
+    let end = s.len()
+    while end > start
+        && !std.text.is_ascii_lower(s.byte(end - 1))
+        && !std.text.is_ascii_digit(s.byte(end - 1))
+    {
+        end -= 1
+    }
+    if start >= end {
+        return "workspace"
+    }
+    s[start..end].clone()
+}
+
+/// Normalizes a relative workspace path by trimming whitespace, leading `./`, and trailing `/`.
+pub fn normalize_rel_path(path: str) -> str {
+    let s = path.trim()
+    let start: u64 = 0
+    while start + 2 <= s.len() && s.byte(start) == '.' && s.byte(start + 1) == '/' {
+        start += 2
+    }
+    let end = s.len()
+    while end > start && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+/// Parses `module(name = ..., version = ...)` metadata from `MODULE.bazel` source text.
+pub fn parse_module_metadata(content: str) -> Option<ModuleMeta> {
+    for call in parse_top_level_calls(content) {
+        if call.func == "module" {
+            let .Some(name) = call.arg_value("name") else {
+                return .None
+            }
+            if name.is_empty() {
+                return .None
+            }
+            let version = call.arg_value("version")
+            return .Some(ModuleMeta { name: move name, version: move version })
+        }
+    }
+    .None
+}
+
+/// Scans top-level Starlark function calls while respecting comments and quoted/raw/triple strings.
+pub fn parse_top_level_calls(src: str) -> Vec<StarlarkCall> {
+    let calls: Vec<StarlarkCall> = []
+    let n = src.len()
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == '#' {
+            i = skip_comment(src, i)
+            continue
+        }
+        if scan_string(src, i) is .Some(scanned) {
+            i = scanned.next
+            continue
+        }
+        if b == '(' || b == '[' || b == '{' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if b == ')' || b == ']' || b == '}' {
+            if depth > 0 {
+                depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if depth == 0 && is_ident_start(b) && is_at_line_start(src, i) {
+            let ident_start = i
+            i = scan_ident_end(src, i)
+            let func = src[ident_start..i].clone()
+            let paren_pos = skip_inline_ws(src, i)
+            if paren_pos < n && src.byte(paren_pos) == '(' {
+                if find_matching_paren(src, paren_pos) is .Some(close_paren) {
+                    let line_start = line_start_offset(src, ident_start)
+                    let call_end = call_span_end(src, close_paren + 1)
+                    let args = parse_keyword_args(src, paren_pos + 1, close_paren)
+                    calls.push(StarlarkCall {
+                        func: move func
+                        span_start: line_start
+                        span_end: call_end
+                        open_paren: paren_pos
+                        close_paren
+                        args: move args
+                    })
+                    i = call_end
+                    continue
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    calls
+}
+
+priv fn parse_keyword_args(src: str, start: u64, end: u64) -> Vec<KeywordArg> {
+    let args: Vec<KeywordArg> = []
+    let i = start
+    let depth: u64 = 0
+    while i < end {
+        let b = src.byte(i)
+        if b == '#' {
+            i = min_u64(skip_comment(src, i), end)
+            continue
+        }
+        if scan_string(src, i) is .Some(scanned) {
+            i = min_u64(scanned.next, end)
+            continue
+        }
+        if b == '(' || b == '[' || b == '{' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if b == ')' || b == ']' || b == '}' {
+            if depth > 0 {
+                depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if depth == 0 && is_ident_start(b) {
+            let name_start = i
+            let name_end = scan_ident_end(src, i)
+            let eq_pos = skip_ws_and_comments(src, name_end, end)
+            let is_single_eq = eq_pos < end
+                && src.byte(eq_pos) == '='
+                && (eq_pos + 1 >= src.len() || src.byte(eq_pos + 1) != '=')
+            if is_single_eq {
+                let val_start = skip_ws_and_comments(src, eq_pos + 1, end)
+                if scan_string(src, val_start) is .Some(scanned) {
+                    if scanned.next <= end {
+                        args.push(KeywordArg {
+                            name: src[name_start..name_end].clone()
+                            value: scanned.value.clone()
+                            literal_start: val_start
+                            literal_end: scanned.next
+                            quote: scanned.quote
+                        })
+                        i = scanned.next
+                        continue
+                    }
+                }
+                i = val_start
+                continue
+            }
+            i = name_end
+            continue
+        }
+        i += 1
+    }
+    args
+}
+
+priv fn find_matching_paren(src: str, open_paren: u64) -> Option<u64> {
+    let n = src.len()
+    let depth: u64 = 0
+    let i = open_paren
+    while i < n {
+        let b = src.byte(i)
+        if b == '#' {
+            i = skip_comment(src, i)
+            continue
+        }
+        if scan_string(src, i) is .Some(scanned) {
+            i = scanned.next
+            continue
+        }
+        if b == '(' || b == '[' || b == '{' {
+            depth += 1
+        } else if b == ')' || b == ']' || b == '}' {
+            if depth > 0 {
+                depth -= 1
+            }
+            if depth == 0 && b == ')' {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn scan_string(src: str, start: u64) -> Option<ScannedString> {
+    let n = src.len()
+    if start >= n {
+        return .None
+    }
+    let i = start
+    let raw = false
+    let first = src.byte(i)
+    if (first == 'r' || first == 'R') && i + 1 < n {
+        let next_b = src.byte(i + 1)
+        if next_b == '"' || next_b == '\'' {
+            raw = true
+            i += 1
+        }
+    }
+    if i >= n {
+        return .None
+    }
+    let quote = src.byte(i)
+    if quote != '"' && quote != '\'' {
+        return .None
+    }
+    let triple = i + 2 < n && src.byte(i + 1) == quote && src.byte(i + 2) == quote
+    i += if triple { 3 } else { 1 }
+    let buf = std.bytes.Bytes.new()
+    while i < n {
+        let b = src.byte(i)
+        if !raw && b == '\\' && i + 1 < n {
+            let esc = src.byte(i + 1)
+            let out_b = match esc {
+                'n' => '\n'
+                't' => '\t'
+                'r' => '\r'
+                other => other
+            }
+            buf.push_byte(out_b)
+            i += 2
+            continue
+        }
+        if triple {
+            if i + 2 < n && b == quote && src.byte(i + 1) == quote && src.byte(i + 2) == quote {
+                let value = std.text.from_utf8_lossy(buf.view_of())
+                return .Some(ScannedString { value: move value, quote, next: i + 3 })
+            }
+        } else if b == quote {
+            let value = std.text.from_utf8_lossy(buf.view_of())
+            return .Some(ScannedString { value: move value, quote, next: i + 1 })
+        }
+        buf.push_byte(b)
+        i += 1
+    }
+    .None
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_'
+}
+
+priv fn is_ident_continue(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn scan_ident_end(src: str, start: u64) -> u64 {
+    let i = start
+    while i < src.len() && is_ident_continue(src.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn skip_comment(src: str, start: u64) -> u64 {
+    let i = start
+    while i < src.len() && src.byte(i) != '\n' {
+        i += 1
+    }
+    i
+}
+
+priv fn skip_inline_ws(src: str, start: u64) -> u64 {
+    let i = start
+    while i < src.len() && (src.byte(i) == ' ' || src.byte(i) == '\t') {
+        i += 1
+    }
+    i
+}
+
+priv fn skip_ws_and_comments(src: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        let b = src.byte(i)
+        if std.text.is_ascii_space(b) {
+            i += 1
+        } else if b == '#' {
+            i = min_u64(skip_comment(src, i), end)
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn line_start_offset(src: str, pos: u64) -> u64 {
+    let i = pos
+    while i > 0 && src.byte(i - 1) != '\n' {
+        i -= 1
+    }
+    i
+}
+
+priv fn is_at_line_start(src: str, pos: u64) -> bool {
+    let start = line_start_offset(src, pos)
+    for i in start..pos {
+        let b = src.byte(i)
+        if b != ' ' && b != '\t' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn call_span_end(src: str, start: u64) -> u64 {
+    let pos = start
+    let n = src.len()
+    while pos < n {
+        let b = src.byte(pos)
+        if b == ' ' || b == '\t' || b == '\r' {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos < n && src.byte(pos) == '#' {
+        pos = skip_comment(src, pos)
+    }
+    if pos < n && src.byte(pos) == '\n' {
+        return pos + 1
+    }
+    pos
+}
+
+priv fn replace_range(s: str, start: u64, end: u64, replacement: str) -> str {
+    let b = std.text.Builder.with_capacity(s.len() + replacement.len())
+    if start > 0 {
+        b.push_str_range(s, 0, start)
+    }
+    b.push_str(replacement)
+    if end < s.len() {
+        b.push_str_range(s, end, s.len() - end)
+    }
+    b.finish()
+}
+
+priv fn trim_start_newlines(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '\n' {
+        i += 1
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn trim_end_newlines(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '\n' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
