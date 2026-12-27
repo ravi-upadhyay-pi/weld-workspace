@@ -15,10 +15,10 @@ test "parse_top_level_calls ignores comments raw strings and triple quotes" {
     let calls = wsu.bazel.parse_top_level_calls(content)
     assert calls.len() == 2
     assert calls[0].func == "module"
-    assert calls[0].arg_value("name") == .Some("ws")
+    assert calls[0].arg_value("name") == "ws"
     assert calls[1].func == "local_path_override"
-    assert calls[1].arg_value("module_name") == .Some("real_lib")
-    assert calls[1].arg_value("path") == .Some("real-lib")
+    assert calls[1].arg_value("module_name") == "real_lib"
+    assert calls[1].arg_value("path") == "real-lib"
 }
 
 test "update_module_name preserves other fields comments and quote style" {
@@ -46,7 +46,7 @@ test "add and remove preserves existing bazel_dep for remote fallback" {
     assert added.contains("module_name = \"shared_lib\"")
     assert added.contains("path = \"shared-lib\"")
 
-    let removed = wsu.bazel.remove_override_from_content(added, "shared-lib", Set.new())
+    let removed = wsu.bazel.remove_override_from_content(added, "shared-lib")
     assert removed == initial
 }
 
@@ -61,7 +61,7 @@ test "add and remove disables and restores remote git_override" {
     assert calls[1].func == "bazel_dep"
     assert calls[2].func == "local_path_override"
 
-    let removed = wsu.bazel.remove_override_from_content(added, "shared-lib", Set.new())
+    let removed = wsu.bazel.remove_override_from_content(added, "shared-lib")
     assert removed == initial
 }
 
@@ -70,19 +70,19 @@ test "add and remove disables and restores archive single_version and multiple_v
     let arc_meta = wsu.bazel.ModuleMeta { name: "arc_lib", version: .Some("1.0.0") }
     let arc_added = wsu.bazel.add_override_to_content(archive, arc_meta, "arc-lib")
     assert arc_added.contains("# archive_override(")
-    assert wsu.bazel.remove_override_from_content(arc_added, "arc-lib", Set.new()) == archive
+    assert wsu.bazel.remove_override_from_content(arc_added, "arc-lib") == archive
 
     let single = "module(name = \"ws\")\n\nbazel_dep(name = \"sv_lib\", version = \"1.0.0\")\nsingle_version_override(\n    module_name = \"sv_lib\",\n    version = \"1.0.1\",\n)\n"
     let sv_meta = wsu.bazel.ModuleMeta { name: "sv_lib", version: .Some("1.0.0") }
     let sv_added = wsu.bazel.add_override_to_content(single, sv_meta, "sv-lib")
     assert sv_added.contains("# single_version_override(")
-    assert wsu.bazel.remove_override_from_content(sv_added, "sv-lib", Set.new()) == single
+    assert wsu.bazel.remove_override_from_content(sv_added, "sv-lib") == single
 
     let multi = "module(name = \"ws\")\n\nbazel_dep(name = \"mv_lib\", version = \"2.0.0\")\nmultiple_version_override(\n    module_name = \"mv_lib\",\n    versions = [\"1.0.0\", \"2.0.0\"],\n)\n"
     let mv_meta = wsu.bazel.ModuleMeta { name: "mv_lib", version: .Some("2.0.0") }
     let mv_added = wsu.bazel.add_override_to_content(multi, mv_meta, "mv-lib")
     assert mv_added.contains("# multiple_version_override(")
-    assert wsu.bazel.remove_override_from_content(mv_added, "mv-lib", Set.new()) == multi
+    assert wsu.bazel.remove_override_from_content(mv_added, "mv-lib") == multi
 }
 
 test "add_override is idempotent and manages multiple siblings cleanly" {
@@ -98,12 +98,12 @@ test "add_override is idempotent and manages multiple siblings cleanly" {
     let overrides = wsu.bazel.parse_workspace_overrides(both)
     assert overrides.len() == 2
 
-    let only_util = wsu.bazel.remove_override_from_content(both, "core", Set.new())
+    let only_util = wsu.bazel.remove_override_from_content(both, "core")
     assert !only_util.contains("core")
     assert only_util.contains("module_name = \"util\"")
     assert only_util.contains("# wsu:start")
 
-    let clean = wsu.bazel.remove_override_from_content(only_util, "util", Set.new())
+    let clean = wsu.bazel.remove_override_from_content(only_util, "util")
     assert clean == initial
 }
 
@@ -132,9 +132,8 @@ test "filesystem add rename and remove preserve custom module names" {
         )?
         assert wsu.bazel.is_repo(root, "core-repo")
         let outcome = wsu.bazel.add_to_workspace(root, "core-repo")?
-        assert outcome.module_name == "acme_core"
-        assert outcome.created_root
-        assert wsu.bazel.has_workspace_entry(root, "core-repo")?
+        assert outcome == "acme_core"
+        assert !wsu.bazel.workspace_overrides(root)?.is_empty()
 
         // Renaming directory preserves custom module name `acme_core`.
         std.sys.Fs.rename(pkg_dir, std.path.join(root, "acme-core-repo"))?
@@ -143,6 +142,29 @@ test "filesystem add rename and remove preserve custom module names" {
         assert renamed_pkg.contains("name = \"acme_core\"")
 
         let _ = wsu.bazel.remove_from_workspace(root, "core-repo")?
-        assert !wsu.bazel.has_workspace_entry(root, "core-repo")?
+        assert wsu.bazel.workspace_overrides(root)?.is_empty()
     }
+}
+
+test "remove keeps an override of the same module that points elsewhere" {
+    let content = "module(name = \"ws\")\n\nlocal_path_override(module_name = \"shared_lib\", path = \"../fork\")\n"
+
+    assert wsu.bazel.remove_override_from_content(content, "shared-lib") == content
+}
+
+test "add and remove restores a hand-written local override with blank lines and a trailing comment" {
+    let content = "module(name = \"ws\")\n\nlocal_path_override(\n    module_name = \"shared_lib\",\n\n    path = \"../fork\",\n)  # my fork\n"
+    let meta = wsu.bazel.ModuleMeta { name: "shared_lib", version: .None }
+
+    let added = wsu.bazel.add_override_to_content(content, meta, "shared-lib")
+
+    assert wsu.bazel.parse_workspace_overrides(added).len() == 1
+    assert wsu.bazel.remove_override_from_content(added, "shared-lib") == content
+}
+
+test "add keeps the managed block where it is" {
+    let content = "module(name = \"ws\")\n\n# wsu:start\nbazel_dep(name = \"core\")\nlocal_path_override(\n    module_name = \"core\",\n    path = \"core\",\n)\n# wsu:end\n\nbazel_dep(name = \"rules_cc\", version = \"0.1.0\")\n"
+    let meta = wsu.bazel.ModuleMeta { name: "core", version: .None }
+
+    assert wsu.bazel.add_override_to_content(content, meta, "core") == content
 }
