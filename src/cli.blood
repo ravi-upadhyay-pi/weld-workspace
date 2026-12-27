@@ -13,7 +13,7 @@ pub enum Command {
     Create { repo_name: str, template: str, user: str, yes: bool }
     Delete { repo_name: str, user: str, yes: bool }
     Rename { old_name: str, new_name: str, user: str, yes: bool }
-    Remove { repo_name: str }
+    Remove { repo_name: str, force: bool }
     Status { remote: str }
     Init { name: str }
     Help { topic: Option<str> }
@@ -123,13 +123,16 @@ priv fn command_help(command: str) -> Option<str> {
         "remove" => """
         Remove a repository from workspace (submodule and overrides only)
 
-        Usage: wsu remove <REPO_NAME>
+        Refuses if the checkout has uncommitted changes, stashes or unpushed commits.
+
+        Usage: wsu remove <REPO_NAME> [--force]
 
         Arguments:
           <REPO_NAME>  Repository name to remove from workspace
 
         Options:
-          -h, --help  Print help
+          -f, --force  Remove even if that discards work
+          -h, --help   Print help
 
         """
         "status" => """
@@ -192,9 +195,9 @@ pub fn parse_args(args: Vec<str>) -> Command fails { ParseError } {
         "delete" => parse_delete(rest)?
         "rename" => parse_rename(rest)?
         "remove" => {
-            let parsed = parse_arguments(command, rest, [], [])?
+            let parsed = parse_arguments(command, rest, [], ["force"])?
             parsed.expect_operands(["<REPO_NAME>"])?
-            .Remove { repo_name: parsed.operands[0].clone() }
+            .Remove { repo_name: parsed.operands[0].clone(), force: parsed.options.contains("force") }
         }
         "status" => {
             let parsed = parse_arguments(command, rest, ["remote"], [])?

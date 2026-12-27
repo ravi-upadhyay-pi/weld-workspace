@@ -73,6 +73,28 @@ priv fn list_submodules(exec: wsu.process.ExecEnv) -> Vec<Submodule> needs { std
     submodules
 }
 
+/// Describes the work that exists only in the checkout or git directory at `repo.cwd`, such as "2 unpushed commits".
+pub fn unsaved_work(
+    repo: wsu.process.ExecEnv,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    let work: Vec<str> = []
+    if wsu.workspace.path_exists(repo.path(".git")) {
+        // Set explicitly, because the user's configuration can hide either kind of change.
+        let args: Vec<str> = ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]
+        push_count(mut work, wsu.process.run(repo, "git", args)?.lines().len(), "uncommitted file", "uncommitted files")
+    }
+    push_count(mut work, wsu.process.run(repo, "git", ["stash", "list"])?.lines().len(), "stash", "stashes")
+    let unpushed = wsu.process.run(repo, "git", ["rev-list", "--branches", "HEAD", "--not", "--remotes"])?
+    push_count(mut work, unpushed.lines().len(), "unpushed commit", "unpushed commits")
+    work
+}
+
+priv fn push_count(mut out: Vec<str>, count: u64, singular: str, plural: str) {
+    if count > 0 {
+        out.push("$count ${if count == 1 { singular } else { plural }}")
+    }
+}
+
 /// Renders the status of the workspace at `exec.cwd` and of every repository in it, one line each.
 pub fn status_text(
     exec: wsu.process.ExecEnv,

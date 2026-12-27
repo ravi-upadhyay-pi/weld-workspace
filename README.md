@@ -63,7 +63,7 @@ Run `wsu` with no arguments for `wsu status`, and `wsu help <command>` for every
 | `wsu add <repo> -u <user> [--https]` | Add `github.com/<user>/<repo>` as a Git submodule and point the workspace's builds at it. Uses SSH unless `--https` is given. |
 | `wsu add <url>` | The same for any Git URL or local path. |
 | `wsu create <repo> <template> -u <user> [-y]` | Copy a template directory into a new repository, create it as a private GitHub repository, and add it if run inside a workspace. |
-| `wsu remove <repo>` | Take a repository out of the workspace. The GitHub repository is not touched. Local changes and unpushed commits in the checkout are lost. |
+| `wsu remove <repo> [-f]` | Take a repository out of the workspace. The GitHub repository is not touched. Refuses if the checkout has uncommitted changes, stashes or unpushed commits, unless `--force` is given. Files that Git ignores are deleted without a check. |
 | `wsu delete <repo> -u <user> [-y]` | Delete the GitHub repository, then remove it from the workspace if it is there. |
 | `wsu rename <old> <new> -u <user> [-y]` | Rename the GitHub repository, then its checkout, module and cell in the workspace. |
 | `wsu status [-r <remote>]` | Show uncommitted files and branch state for the workspace and every repository in it. |
