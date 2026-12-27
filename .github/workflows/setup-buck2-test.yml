@@ -1,0 +1,160 @@
+name: Test setup-buck2 Action
+on:
+  pull_request:
+    paths:
+      - '.github/actions/setup-buck2/**'
+      - '.github/workflows/setup-buck2-test.yml'
+  push:
+    branches: [main]
+    paths:
+      - '.github/actions/setup-buck2/**'
+      - '.github/workflows/setup-buck2-test.yml'
+jobs:
+  test-prelude-cache:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create prelude smoke-test repo
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/smoke-prelude
+          mkdir -p /tmp/smoke-prelude
+          cd /tmp/smoke-prelude
+          git init -q
+          cat > .gitignore <<'EOF'
+          buck-out/
+          EOF
+          cat > .buckconfig <<'EOF'
+          [cells]
+          root = .
+          prelude = prelude
+          none = none
+          [external_cells]
+          prelude = bundled
+          [cell_aliases]
+          toolchains = none
+          config = prelude
+          ovr_config = prelude
+          fbcode = none
+          fbsource = none
+          fbcode_macros = none
+          buck = none
+          [parser]
+          target_platform_detector_spec = target:root//...->prelude//platforms:default
+          [build]
+          execution_platforms = prelude//platforms:default
+          EOF
+          printf 'run-%s-%s\n' "${GITHUB_RUN_ID:-local}" "${GITHUB_RUN_ATTEMPT:-1}" > salt.txt
+          cat > defs.bzl <<'EOF'
+          def _stamp_impl(ctx):
+              out = ctx.actions.declare_output("stamp.txt")
+              ctx.actions.run(
+                  ["sh", "-c", 'printf "%s:%s\n" "$(cat "$1")" "$(date +%s%N)" > "$2"', "--", ctx.attrs.salt, out.as_output()],
+                  category = "stamp",
+              )
+              return [DefaultInfo(default_output = out)]
+          stamp = rule(impl = _stamp_impl, attrs = {"salt": attrs.source()})
+          def _stamp_test_impl(ctx):
+              script = ctx.actions.declare_output("check.sh")
+              ctx.actions.run(
+                  ["sh", "-c", 'printf "#!/bin/sh\ngrep -q ^run- \\"\$1\\"\\n" > "$1" && chmod +x "$1"', "--", script.as_output()],
+                  category = "gen_test",
+              )
+              return [
+                  DefaultInfo(default_output = script),
+                  ExternalRunnerTestInfo(type = "custom", command = [script, ctx.attrs.dep[DefaultInfo].default_outputs[0]]),
+              ]
+          stamp_test = rule(impl = _stamp_test_impl, attrs = {"dep": attrs.dep()})
+          EOF
+          cat > BUCK <<'EOF'
+          load(":defs.bzl", "stamp", "stamp_test")
+          stamp(name = "hello", salt = "salt.txt")
+          stamp_test(name = "hello_test", dep = ":hello")
+          EOF
+          git add .
+          git -c user.name=CI -c user.email=ci@example.com commit -q -m "init"
+      - uses: ./.github/actions/setup-buck2
+        with:
+          cache-key-prefix: setup-buck2-selftest-prelude
+          max-cache-gb: '1'
+          working-directory: /tmp/smoke-prelude
+      - name: Verify cold build then 100% REAPI cache hit
+        working-directory: /tmp/smoke-prelude
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain)"
+          OUT1=$(buck2 build //:hello --show-output 2>/tmp/b1.log | awk '{print $2}')
+          cat /tmp/b1.log
+          grep -q 'Cache hits: 0%' /tmp/b1.log
+          STAMP1=$(cat "$OUT1")
+          buck2 test //...
+          buck2 clean
+          OUT2=$(buck2 build //:hello --show-output 2>/tmp/b2.log | awk '{print $2}')
+          cat /tmp/b2.log
+          grep -q 'Cache hits: 100%' /tmp/b2.log
+          STAMP2=$(cat "$OUT2")
+          test "$STAMP1" = "$STAMP2"
+          buck2 test //...
+          test -z "$(git status --porcelain)"
+  test-minimal-cache:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create minimal (no-prelude) smoke-test repo
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/smoke-minimal
+          mkdir -p /tmp/smoke-minimal
+          cd /tmp/smoke-minimal
+          cat > .buckconfig <<'EOF'
+          [cells]
+          root = .
+          EOF
+          printf 'min-%s-%s\n' "${GITHUB_RUN_ID:-local}" "${GITHUB_RUN_ATTEMPT:-1}" > salt.txt
+          cat > defs.bzl <<'EOF'
+          def _stamp_impl(ctx):
+              out = ctx.actions.declare_output("stamp.txt")
+              ctx.actions.run(
+                  ["sh", "-c", 'printf "%s:%s\n" "$(cat "$1")" "$(date +%s%N)" > "$2"', "--", ctx.attrs.salt, out.as_output()],
+                  category = "stamp",
+              )
+              return [DefaultInfo(default_output = out)]
+          stamp = rule(impl = _stamp_impl, attrs = {"salt": attrs.source()})
+          EOF
+          cat > BUCK <<'EOF'
+          load(":defs.bzl", "stamp")
+          stamp(name = "hello", salt = "salt.txt")
+          EOF
+      - uses: ./.github/actions/setup-buck2
+        with:
+          cache-key-prefix: setup-buck2-selftest-minimal
+          max-cache-gb: '1'
+          working-directory: /tmp/smoke-minimal
+      - name: Verify cold build then 100% REAPI cache hit
+        working-directory: /tmp/smoke-minimal
+        run: |
+          set -euo pipefail
+          OUT1=$(buck2 build //:hello --show-output 2>/tmp/m1.log | awk '{print $2}')
+          cat /tmp/m1.log
+          grep -q 'Cache hits: 0%' /tmp/m1.log
+          STAMP1=$(cat "$OUT1")
+          buck2 clean
+          OUT2=$(buck2 build //:hello --show-output 2>/tmp/m2.log | awk '{print $2}')
+          cat /tmp/m2.log
+          grep -q 'Cache hits: 100%' /tmp/m2.log
+          STAMP2=$(cat "$OUT2")
+          test "$STAMP1" = "$STAMP2"
+  test-no-cache:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-buck2
+        with:
+          enable-cache: 'false'
+      - name: Verify Buck2 installed without cache files
+        run: |
+          set -euo pipefail
+          buck2 --version
+          test ! -e .buckconfig.local
+          test ! -e .buck2-ci-cache
+          ! curl -fsS http://127.0.0.1:8981/status >/dev/null 2>&1

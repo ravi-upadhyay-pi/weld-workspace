@@ -1,0 +1,171 @@
+name: Setup Buck2
+description: Install Buck2 and optionally configure a localhost bazel-remote REAPI action cache backed by actions/cache.
+inputs:
+  buck2-version:
+    description: Buck2 release tag to install.
+    required: false
+    default: '2026-12-15'
+  bazel-remote-version:
+    description: bazel-remote version (without leading v) to install when caching is enabled.
+    required: false
+    default: '2.6.4'
+  cache-key-prefix:
+    description: Prefix for the GitHub Actions cache key storing the bazel-remote directory.
+    required: false
+    default: 'buck2-re'
+  enable-cache:
+    description: Enable localhost bazel-remote REAPI action cache and CAS.
+    required: false
+    default: 'true'
+  max-cache-gb:
+    description: Maximum on-disk size in GiB for bazel-remote LRU eviction.
+    required: false
+    default: '4'
+  working-directory:
+    description: Buck2 project root containing .buckconfig.
+    required: false
+    default: '.'
+runs:
+  using: composite
+  steps:
+    - name: Cache Buck2 binary
+      id: buck2-cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.local/bin/buck2
+        key: buck2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.buck2-version }}
+    - name: Install Buck2
+      shell: bash
+      env:
+        BUCK2_VERSION: ${{ inputs.buck2-version }}
+        CACHE_HIT: ${{ steps.buck2-cache.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$HOME/.local/bin"
+        if [ "$CACHE_HIT" != "true" ] || [ ! -x "$HOME/.local/bin/buck2" ]; then
+          case "$(uname -s):$(uname -m)" in
+            Linux:x86_64) TARGET="x86_64-unknown-linux-gnu" ;;
+            Linux:aarch64|Linux:arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+            Darwin:x86_64) TARGET="x86_64-apple-darwin" ;;
+            Darwin:arm64) TARGET="aarch64-apple-darwin" ;;
+            *) echo "::error::Unsupported platform: $(uname -s):$(uname -m)"; exit 1 ;;
+          esac
+          if ! command -v zstd >/dev/null 2>&1; then
+            if [ "$(uname -s)" = "Linux" ]; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends zstd
+            else
+              brew install zstd
+            fi
+          fi
+          curl -fsSL "https://github.com/facebook/buck2/releases/download/${BUCK2_VERSION}/buck2-${TARGET}.zst" -o /tmp/buck2.zst
+          zstd -df /tmp/buck2.zst -o "$HOME/.local/bin/buck2"
+          rm -f /tmp/buck2.zst
+          chmod +x "$HOME/.local/bin/buck2"
+        fi
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        "$HOME/.local/bin/buck2" --version
+    - name: Cache bazel-remote binary
+      if: inputs.enable-cache == 'true'
+      id: bazel-remote-cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.local/bin/bazel-remote
+        key: bazel-remote-${{ runner.os }}-${{ runner.arch }}-${{ inputs.bazel-remote-version }}
+    - name: Install bazel-remote
+      if: inputs.enable-cache == 'true'
+      shell: bash
+      env:
+        BAZEL_REMOTE_VERSION: ${{ inputs.bazel-remote-version }}
+        CACHE_HIT: ${{ steps.bazel-remote-cache.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$HOME/.local/bin"
+        if [ "$CACHE_HIT" != "true" ] || [ ! -x "$HOME/.local/bin/bazel-remote" ]; then
+          case "$(uname -s)" in
+            Linux) OS="linux" ;;
+            Darwin) OS="darwin" ;;
+            *) echo "::error::Unsupported OS: $(uname -s)"; exit 1 ;;
+          esac
+          case "$(uname -m)" in
+            x86_64) ARCH="amd64" ;;
+            aarch64|arm64) ARCH="arm64" ;;
+            *) echo "::error::Unsupported arch: $(uname -m)"; exit 1 ;;
+          esac
+          curl -fsSL "https://github.com/buchgr/bazel-remote/releases/download/v${BAZEL_REMOTE_VERSION}/bazel-remote-${BAZEL_REMOTE_VERSION}-${OS}-${ARCH}" -o "$HOME/.local/bin/bazel-remote"
+          chmod +x "$HOME/.local/bin/bazel-remote"
+        fi
+    - name: Restore Buck2 REAPI cache
+      if: inputs.enable-cache == 'true'
+      uses: actions/cache@v4
+      with:
+        path: /tmp/buck2-re-cache
+        key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+        restore-keys: |
+          ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-
+    - name: Start bazel-remote and configure Buck2 cache
+      if: inputs.enable-cache == 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        MAX_CACHE_GB: ${{ inputs.max-cache-gb }}
+        WORKDIR: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        if [ ! -f "$WORKDIR/.buckconfig" ]; then
+          echo "::error::No .buckconfig found in '$WORKDIR'; run actions/checkout before setup-buck2 or set working-directory."
+          exit 1
+        fi
+        mkdir -p /tmp/buck2-re-cache
+        if ! curl -fsS http://127.0.0.1:8981/status >/dev/null 2>&1; then
+          "$HOME/.local/bin/bazel-remote" \
+            --dir=/tmp/buck2-re-cache \
+            --max_size="$MAX_CACHE_GB" \
+            --grpc_address=127.0.0.1:8980 \
+            --http_address=127.0.0.1:8981 \
+            </dev/null >/tmp/bazel-remote.log 2>&1 &
+          READY=0
+          for _ in $(seq 1 100); do
+            if curl -fsS http://127.0.0.1:8981/status >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 0.1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "::error::bazel-remote failed to start"
+            cat /tmp/bazel-remote.log || true
+            exit 1
+          fi
+        fi
+        VARIANT="minimal"
+        if grep -Eq '^[[:space:]]*prelude[[:space:]]*=' "$WORKDIR/.buckconfig"; then
+          VARIANT="prelude"
+        fi
+        rm -rf "$WORKDIR/.buck2-ci-cache"
+        cp -R "$ACTION_PATH/platform/$VARIANT" "$WORKDIR/.buck2-ci-cache"
+        LOCAL_CFG="$WORKDIR/.buckconfig.local"
+        if ! grep -Fq '[buck2_re_client]' "$LOCAL_CFG" 2>/dev/null; then
+          [ -s "$LOCAL_CFG" ] && printf '\n' >> "$LOCAL_CFG"
+          cat >> "$LOCAL_CFG" <<'EOF'
+        [cells]
+        buck2_ci_cache = .buck2-ci-cache
+        [build]
+        execution_platforms = buck2_ci_cache//:default
+        [buck2]
+        default_allow_cache_upload = true
+        [buck2_re_client]
+        address = grpc://127.0.0.1:8980
+        tls = false
+        EOF
+        fi
+        if EXCLUDE_FILE=$(git -C "$WORKDIR" rev-parse --git-path info/exclude 2>/dev/null); then
+          case "$EXCLUDE_FILE" in
+            /*) ;;
+            *) EXCLUDE_FILE="$WORKDIR/$EXCLUDE_FILE" ;;
+          esac
+          mkdir -p "$(dirname "$EXCLUDE_FILE")"
+          for ENTRY in '.buckconfig.local' '.buck2-ci-cache/'; do
+            grep -Fxq "$ENTRY" "$EXCLUDE_FILE" 2>/dev/null || printf '%s\n' "$ENTRY" >> "$EXCLUDE_FILE"
+          done
+        fi

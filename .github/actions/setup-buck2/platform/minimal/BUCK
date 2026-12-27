@@ -1,0 +1,6 @@
+load(":defs.bzl", "cached_execution_platform")
+
+cached_execution_platform(
+    name = "default",
+    visibility = ["PUBLIC"],
+)
