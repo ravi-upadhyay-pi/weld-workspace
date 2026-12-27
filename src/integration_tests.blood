@@ -456,7 +456,7 @@ test "bazel delete rename custom module name and missing dir cleanup" {
 
         // Remove cleans override even when local dir was already deleted.
         std.sys.Fs.remove_tree(std.path.join(ws, "pkg-b2"))?
-        let _ = run_wsu_ok(ws, fake, ["remove", "pkg-b2"])?
+        let _ = run_wsu_ok(ws, fake, ["remove", "pkg-b2", "--force"])?
         let final_mod = std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))?
         assert !final_mod.contains("pkg-b2")
     }
@@ -521,7 +521,7 @@ test "buck2 create add remove fallback rename and delete" {
         assert after_del.contains("cell_a2 = cell-a2")
 
         std.sys.Fs.remove_tree(std.path.join(ws2, "cell-a2"))?
-        let _ = run_wsu_ok(ws2, fake, ["remove", "cell-a2"])?
+        let _ = run_wsu_ok(ws2, fake, ["remove", "cell-a2", "--force"])?
         let after_missing = std.sys.Fs.read_text(std.path.join(ws2, ".buckconfig"))?
         assert !after_missing.contains("cell_a2")
     }
@@ -571,7 +571,7 @@ test "polyglot bazel and buck2 repo wires both and reports overrides and missing
         assert missing_out.contains("[bazel:dual-lib, buck2:dual_lib]")
 
         // `wsu remove` clears both Bazel and Buck2 overrides.
-        let _ = run_wsu_ok(ws, fake, ["remove", "dual-lib"])?
+        let _ = run_wsu_ok(ws, fake, ["remove", "dual-lib", "--force"])?
         let after_out = run_wsu_ok(ws, fake, ["status"])?
         assert !after_out.contains("dual-lib")
     }
@@ -810,5 +810,83 @@ test "confirmation with closed input cancels" {
         let _ = run_wsu_ok(base, fake, ["delete", "precious", "-u", "testuser"])?
 
         assert fake_gh_log(fake)?.is_empty()
+    }
+}
+
+/// Creates workspace `<base>/ws` with the clean, pushed submodule `lib`, and returns the workspace path.
+priv fn make_workspace_with_lib(
+    base: str,
+    fake: FakeGh,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, wsu.cli.ParseError, wsu.error.WsuError } {
+    let remote = make_bare_repo(base, "lib", [("MODULE.bazel", "module(name = \"lib\")\n")], fake)?
+    let _ = run_wsu_ok(base, fake, ["init", "ws"])?
+    let ws = std.path.join(base, "ws")
+    let _ = run_wsu_ok(ws, fake, ["add", remote])?
+    ws
+}
+
+test "remove refuses uncommitted changes and leaves the workspace unchanged" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-dirty-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fake = setup_fake_gh(tmp.path())?
+        let ws = make_workspace_with_lib(tmp.path(), fake)?
+        let lib = std.path.join(ws, "lib")
+        let manifest = std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))?
+
+        std.sys.write_text(std.path.join(lib, "new.txt"), "new\n")?
+        let untracked = run_wsu_err(ws, fake, ["remove", "lib"])?
+        let _ = run_git(lib, fake, ["add", "new.txt"])?
+        let staged = run_wsu_err(ws, fake, ["remove", "lib"])?
+        let _ = run_git(lib, fake, ["reset", "--hard"])?
+        std.sys.write_text(std.path.join(lib, "MODULE.bazel"), "changed\n")?
+        let unstaged = run_wsu_err(ws, fake, ["remove", "lib"])?
+
+        assert untracked.contains("'lib' has 1 uncommitted file. ")
+        assert untracked.contains("wsu remove --force lib")
+        assert staged.contains("1 uncommitted file")
+        assert unstaged.contains("1 uncommitted file")
+        assert std.sys.Fs.read_text(std.path.join(lib, "MODULE.bazel"))? == "changed\n"
+        assert std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))? == manifest
+    }
+}
+
+test "remove refuses unpushed commits on any branch and stashes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-unpushed-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fake = setup_fake_gh(tmp.path())?
+        let ws = make_workspace_with_lib(tmp.path(), fake)?
+        let lib = std.path.join(ws, "lib")
+        std.sys.write_text(std.path.join(lib, "MODULE.bazel"), "stashed\n")?
+        let _ = run_git(lib, fake, ["stash"])?
+        let _ = run_git(lib, fake, ["checkout", "-b", "feature"])?
+        let _ = run_git(lib, fake, ["commit", "--allow-empty", "-m", "Local work"])?
+        let _ = run_git(lib, fake, ["checkout", "main"])?
+
+        let error = run_wsu_err(ws, fake, ["remove", "lib"])?
+        std.sys.Fs.remove_tree(lib)?
+        let error_without_checkout = run_wsu_err(ws, fake, ["remove", "lib"])?
+
+        assert error.contains("'lib' has 1 stash, 1 unpushed commit. ")
+        assert error_without_checkout.contains("1 stash, 1 unpushed commit")
+    }
+}
+
+test "remove with force discards uncommitted and unpushed work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-force-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fake = setup_fake_gh(tmp.path())?
+        let ws = make_workspace_with_lib(tmp.path(), fake)?
+        let lib = std.path.join(ws, "lib")
+        let _ = run_git(lib, fake, ["commit", "--allow-empty", "-m", "Local work"])?
+        std.sys.write_text(std.path.join(lib, "new.txt"), "new\n")?
+
+        let _ = run_wsu_ok(ws, fake, ["remove", "--force", "lib"])?
+
+        assert !std.sys.Fs.exists(lib)?
+        assert !std.sys.Fs.exists(std.path.join(ws, ".git/modules/lib"))?
+        assert !std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))?.contains("lib")
     }
 }

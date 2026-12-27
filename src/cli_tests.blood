@@ -30,7 +30,9 @@ test "parses all subcommands and flag styles" {
     assert wsu.cli.parse_args(["create", "pkg", "-t=/tmp/tpl", "--user=alice", "-y"])?
         == wsu.cli.Command.Create { repo_name: "pkg", template: "/tmp/tpl", user: "alice", yes: true }
 
-    assert wsu.cli.parse_args(["remove", "pkg"])? == wsu.cli.Command.Remove { repo_name: "pkg" }
+    assert wsu.cli.parse_args(["remove", "pkg"])? == wsu.cli.Command.Remove { repo_name: "pkg", force: false }
+    assert wsu.cli.parse_args(["remove", "pkg", "--force"])? == wsu.cli.Command.Remove { repo_name: "pkg", force: true }
+    assert wsu.cli.parse_args(["remove", "-f", "pkg"])? == wsu.cli.Command.Remove { repo_name: "pkg", force: true }
     assert wsu.cli.parse_args(["delete", "pkg", "-u", "alice", "-y"])?
         == wsu.cli.Command.Delete { repo_name: "pkg", user: "alice", yes: true }
     assert wsu.cli.parse_args(["rename", "old", "new", "--user", "alice", "--yes"])?
@@ -81,10 +83,10 @@ test "invalid arguments produce ParseError" {
 }
 
 test "directory arguments completed by the shell lose their trailing slash" {
-    assert wsu.cli.parse_args(["remove", "rules-blood/"])? == wsu.cli.Command.Remove { repo_name: "rules-blood" }
+    assert wsu.cli.parse_args(["remove", "rules-blood/"])? == wsu.cli.Command.Remove { repo_name: "rules-blood", force: false }
     assert (try wsu.cli.parse_args(["remove", ""])).is_err()
 }
 
 test "arguments after a double dash are never options" {
-    assert wsu.cli.parse_args(["remove", "--", "-h"])? == wsu.cli.Command.Remove { repo_name: "-h" }
+    assert wsu.cli.parse_args(["remove", "--", "-h"])? == wsu.cli.Command.Remove { repo_name: "-h", force: false }
 }

@@ -10,7 +10,7 @@ pub fn execute(
         .Create { repo_name, template, user, yes } => create(exec, repo_name, template, user, yes)?
         .Delete { repo_name, user, yes } => delete(exec, repo_name, user, yes)?
         .Rename { old_name, new_name, user, yes } => rename(exec, old_name, new_name, user, yes)?
-        .Remove { repo_name } => remove(exec, repo_name)?
+        .Remove { repo_name, force } => remove(exec, repo_name, force)?
         .Status { remote } => write_stdout(wsu.git.status_text(workspace_of(exec)?, remote)?)?
         .Init { name } => init(exec, name)?
         .Help { topic } => write_stdout(wsu.cli.help_text(topic))?
@@ -153,9 +153,13 @@ priv fn rename(
 priv fn remove(
     exec: wsu.process.ExecEnv,
     repo_name: str,
+    force: bool,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
     let workspace = workspace_of(exec)?
     let submodule = wsu.git.submodule_name(workspace, repo_name)
+    if submodule is .Some(submodule_name) && !force {
+        require_no_unsaved_work(workspace, repo_name, submodule_name)?
+    }
     let was_wired = unwire(workspace.cwd, repo_name)?
     if submodule is .Some(submodule_name) {
         remove_submodule(workspace, repo_name, submodule_name)?
@@ -163,6 +167,28 @@ priv fn remove(
         fail wsu.error.msg("'$repo_name' is not a submodule or a Bazel/Buck2 override in this workspace.")
     }
     info_line("Success.")?
+}
+
+priv fn require_no_unsaved_work(
+    workspace: wsu.process.ExecEnv,
+    path: str,
+    submodule_name: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    let repo = workspace.with_cwd(workspace.path(path))
+    if !wsu.workspace.path_exists(repo.path(".git")) {
+        // Commits outlive a checkout that was deleted by hand.
+        repo = workspace.with_cwd(workspace.path(".git/modules/$submodule_name"))
+        if !wsu.workspace.path_exists(repo.cwd) {
+            return
+        }
+        // Git otherwise fails to enter the deleted checkout, which this directory's configuration names.
+        repo.extra_env.push(wsu.process.EnvVar { key: "GIT_DIR", value: "." })
+        repo.extra_env.push(wsu.process.EnvVar { key: "GIT_WORK_TREE", value: "." })
+    }
+    let work = wsu.git.unsaved_work(repo)?
+    if !work.is_empty() {
+        fail wsu.error.msg("'$path' has ${std.text.join(work, ", ")}. Commit and push first, or discard them with 'wsu remove --force $path'.")
+    }
 }
 
 /// Returns `exec` moved to the root of the workspace, so commands also work from its subdirectories.
