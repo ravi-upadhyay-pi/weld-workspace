@@ -1,0 +1,3 @@
+load("@rules_blood//buck2:toolchain.bzl", "blood_toolchain_download")
+
+blood_toolchain_download(name = "blood")
