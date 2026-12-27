@@ -27,492 +27,350 @@ pub fn version_text() -> str {
 
 /// Returns usage text for the root CLI or a named subcommand.
 pub fn help_text(topic: Option<str>) -> str {
-    let .Some(sub) = topic else {
-        return root_help()
-    }
-    match sub {
-        "add" => "Clone an existing repository as a Git submodule and update workspace\n\nUsage: wsu add <REPO_NAME> --user <USER> [--https]\n       wsu add <REPO_URL>\n\nArguments:\n  <REPO_NAME>  Repository name (cloned via SSH by default) or full Git URL\n\nOptions:\n  -u, --user <USER>  GitHub username (required unless <REPO_NAME> is a URL)\n      --https        Use HTTPS instead of SSH when resolving a GitHub repo name\n  -h, --help         Print help\n"
-        "create" => "Create a new repository from a template path and update workspace\n\nUsage: wsu create <REPO_NAME> <TEMPLATE> --user <USER> [--yes]\n       wsu create <REPO_NAME> --template <TEMPLATE> --user <USER> [--yes]\n\nArguments:\n  <REPO_NAME>  Name of the repository to create\n  <TEMPLATE>   Path to the template directory\n\nOptions:\n  -t, --template <PATH>  Path to the template directory\n  -u, --user <USER>      GitHub username\n  -y, --yes              Skip confirmation prompt\n  -h, --help             Print help\n"
-        "delete" => "Delete a repository from remote (and from workspace if it's added)\n\nUsage: wsu delete <REPO_NAME> --user <USER> [--yes]\n\nArguments:\n  <REPO_NAME>  Repository name to delete\n\nOptions:\n  -u, --user <USER>  GitHub username\n  -y, --yes          Skip confirmation prompt\n  -h, --help         Print help\n"
-        "rename" => "Rename a repository (from workspace and remote, or just remote)\n\nUsage: wsu rename <OLD_NAME> <NEW_NAME> --user <USER> [--yes]\n\nArguments:\n  <OLD_NAME>  Current repository name\n  <NEW_NAME>  New repository name\n\nOptions:\n  -u, --user <USER>  GitHub username\n  -y, --yes          Skip confirmation prompt\n  -h, --help         Print help\n"
-        "remove" => "Remove a repository from workspace (submodule and overrides only)\n\nUsage: wsu remove <REPO_NAME>\n\nArguments:\n  <REPO_NAME>  Repository name to remove from workspace\n\nOptions:\n  -h, --help  Print help\n"
-        "status" => "Show status of all git repos in workspace\n\nUsage: wsu status [--remote <REMOTE>]\n\nOptions:\n  -r, --remote <REMOTE>  Git remote name [default: origin]\n  -h, --help             Print help\n\nLegend: A: ahead, B: behind, D: diverged, S: synced, N: new, *: active branch\n"
-        "init" => "Initialize a new local workspace\n\nUsage: wsu init <NAME>\n\nArguments:\n  <NAME>  Workspace directory name\n\nOptions:\n  -h, --help  Print help\n"
-        "help" => "Print this message or the help of the given subcommand(s)\n\nUsage: wsu help [COMMAND]\n"
-        _ => root_help()
+    match topic {
+        .Some(command) => command_help(command) ?? root_help()
+        .None => root_help()
     }
 }
 
 priv fn root_help() -> str {
-    "wsu\nWorkspace utilities for managing Git repositories in Bazel and Buck2 workspaces\n\nUsage: wsu [COMMAND]\n\nCommands:\n  add     Clone an existing repository and update workspace\n  create  Create a new repository from a template path and update workspace\n  delete  Delete a repository from remote (and from workspace if it's added)\n  rename  Rename a repository (from workspace and remote, or just remote)\n  remove  Remove a repository from workspace (submodule and overrides only)\n  status  Show status of all git repos in workspace\n  init    Initialize a new local workspace\n  help    Print this message or the help of the given subcommand(s)\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n"
+    """
+    wsu
+    Workspace utilities for managing Git repositories in Bazel and Buck2 workspaces
+
+    Usage: wsu [COMMAND]
+
+    Commands:
+      add     Clone an existing repository and update workspace
+      create  Create a new repository from a template path and update workspace
+      delete  Delete a repository from remote (and from workspace if it's added)
+      rename  Rename a repository (from workspace and remote, or just remote)
+      remove  Remove a repository from workspace (submodule and overrides only)
+      status  Show status of all git repos in workspace
+      init    Initialize a new local workspace
+      help    Print this message or the help of the given subcommand(s)
+
+    Options:
+      -h, --help     Print help
+      -V, --version  Print version
+
+    """
 }
 
-priv fn is_known_subcommand(name: str) -> bool {
-    name == "add"
-        || name == "create"
-        || name == "delete"
-        || name == "rename"
-        || name == "remove"
-        || name == "status"
-        || name == "init"
-        || name == "help"
+priv fn command_help(command: str) -> Option<str> {
+    let text = match command {
+        "add" => """
+        Clone an existing repository as a Git submodule and update workspace
+
+        Usage: wsu add <REPO_NAME> --user <USER> [--https]
+               wsu add <REPO_URL>
+
+        Arguments:
+          <REPO_NAME>  Repository name (cloned via SSH by default) or full Git URL
+
+        Options:
+          -u, --user <USER>  GitHub username (required unless <REPO_NAME> is a URL)
+              --https        Use HTTPS instead of SSH when resolving a GitHub repo name
+          -h, --help         Print help
+
+        """
+        "create" => """
+        Create a new repository from a template path and update workspace
+
+        Usage: wsu create <REPO_NAME> <TEMPLATE> --user <USER> [--yes]
+               wsu create <REPO_NAME> --template <TEMPLATE> --user <USER> [--yes]
+
+        Arguments:
+          <REPO_NAME>  Name of the repository to create
+          <TEMPLATE>   Path to the template directory
+
+        Options:
+          -t, --template <PATH>  Path to the template directory
+          -u, --user <USER>      GitHub username
+          -y, --yes              Skip confirmation prompt
+          -h, --help             Print help
+
+        """
+        "delete" => """
+        Delete a repository from remote (and from workspace if it's added)
+
+        Usage: wsu delete <REPO_NAME> --user <USER> [--yes]
+
+        Arguments:
+          <REPO_NAME>  Repository name to delete
+
+        Options:
+          -u, --user <USER>  GitHub username
+          -y, --yes          Skip confirmation prompt
+          -h, --help         Print help
+
+        """
+        "rename" => """
+        Rename a repository (from workspace and remote, or just remote)
+
+        Usage: wsu rename <OLD_NAME> <NEW_NAME> --user <USER> [--yes]
+
+        Arguments:
+          <OLD_NAME>  Current repository name
+          <NEW_NAME>  New repository name
+
+        Options:
+          -u, --user <USER>  GitHub username
+          -y, --yes          Skip confirmation prompt
+          -h, --help         Print help
+
+        """
+        "remove" => """
+        Remove a repository from workspace (submodule and overrides only)
+
+        Usage: wsu remove <REPO_NAME>
+
+        Arguments:
+          <REPO_NAME>  Repository name to remove from workspace
+
+        Options:
+          -h, --help  Print help
+
+        """
+        "status" => """
+        Show status of all git repos in workspace
+
+        Usage: wsu status [--remote <REMOTE>]
+
+        Options:
+          -r, --remote <REMOTE>  Git remote name [default: origin]
+          -h, --help             Print help
+
+        Legend: A: ahead, B: behind, D: diverged, S: synced, N: new, *: active branch
+
+        """
+        "init" => """
+        Initialize a new local workspace
+
+        Usage: wsu init <NAME>
+
+        Arguments:
+          <NAME>  Workspace directory name
+
+        Options:
+          -h, --help  Print help
+
+        """
+        "help" => """
+        Print this message or the help of the given subcommand(s)
+
+        Usage: wsu help [COMMAND]
+
+        """
+        _ => return .None
+    }
+    .Some(move text)
 }
 
 /// Parses command-line arguments (excluding argv[0], matching `std.os.args()`).
 pub fn parse_args(args: Vec<str>) -> Command fails { ParseError } {
     if args.is_empty() {
-        return Command.Status { remote: "origin" }
+        return .Status { remote: "origin" }
     }
-    let first = args[0].clone()
-    if first == "-h" || first == "--help" {
-        return Command.Help { topic: .None }
+    let command = args[0].clone()
+    if command == "-h" || command == "--help" {
+        return .Help { topic: .None }
     }
-    if first == "-V" || first == "--version" {
-        return Command.Version
+    if command == "-V" || command == "--version" {
+        return .Version
     }
-    let rest = slice_from(args, 1)
-    match first {
-        "help" => parse_help(rest)?
-        "status" => parse_status(rest)?
-        "init" => parse_init(rest)?
+    if command_help(command) is .None {
+        fail ParseError { message: "unknown command '$command'. Run 'wsu --help' for usage." }
+    }
+    let rest = args.slice(1, args.len())
+    if wants_help(rest) {
+        return .Help { topic: .Some(move command) }
+    }
+    match command {
         "add" => parse_add(rest)?
         "create" => parse_create(rest)?
-        "remove" => parse_remove(rest)?
         "delete" => parse_delete(rest)?
         "rename" => parse_rename(rest)?
-        _ => fail ParseError { message: "unknown command '$first'. Run 'wsu --help' for usage." }
+        "remove" => {
+            let parsed = parse_arguments(command, rest, [], [])?
+            parsed.expect_operands(["<REPO_NAME>"])?
+            .Remove { repo_name: parsed.operands[0].clone() }
+        }
+        "status" => {
+            let parsed = parse_arguments(command, rest, ["remote"], [])?
+            parsed.expect_operands([])?
+            .Status { remote: parsed.options.lookup("remote") ?? "origin" }
+        }
+        "init" => {
+            let parsed = parse_arguments(command, rest, [], [])?
+            parsed.expect_operands(["<NAME>"])?
+            .Init { name: parsed.operands[0].clone() }
+        }
+        _ => parse_help(rest)?
     }
 }
 
-priv fn slice_from(args: Vec<str>, start: u64) -> Vec<str> {
-    let out: Vec<str> = []
-    for i in start..args.len() {
-        out.push(args[i].clone())
+priv fn parse_add(args: Vec<str>) -> Command fails { ParseError } {
+    let parsed = parse_arguments("add", args, ["user"], ["https"])?
+    parsed.expect_operands(["<REPO_NAME>"])?
+    let repo = parsed.operands[0].clone()
+    if is_git_url(repo) {
+        let repo_name = repo_name_from_url(repo)
+        if repo_name.is_empty() {
+            fail ParseError { message: "cannot derive repository name from '$repo'" }
+        }
+        return .Add { repo_name: move repo_name, url: move repo }
     }
-    out
+    let .Some(user) = parsed.options.lookup("user") else {
+        fail ParseError { message: "missing required option --user <USER> for 'add' (or pass a full repository URL)" }
+    }
+    let host = if parsed.options.contains("https") { "https://github.com/" } else { "git@github.com:" }
+    .Add { url: "$host$user/$repo.git", repo_name: move repo }
 }
 
-priv fn take_option_value(args: Vec<str>, idx: u64, flag: str) -> (str, u64) fails { ParseError } {
-    if idx + 1 >= args.len() {
-        fail ParseError { message: "option '$flag' requires a value" }
+priv fn parse_create(args: Vec<str>) -> Command fails { ParseError } {
+    let parsed = parse_arguments("create", args, ["template", "user"], ["yes"])?
+    if parsed.options.lookup("template") is .Some(template) {
+        parsed.operands.push(template.clone())
     }
-    (args[idx + 1].clone(), idx + 2)
+    parsed.expect_operands(["<REPO_NAME>", "<TEMPLATE>"])?
+    .Create {
+        repo_name: parsed.operands[0].clone()
+        template: parsed.operands[1].clone()
+        user: parsed.required_user()?
+        yes: parsed.options.contains("yes")
+    }
 }
 
-priv fn strip_eq_opt(arg: str, prefix: str) -> Option<str> {
-    if arg.starts_with(prefix) {
-        return .Some(arg[prefix.len()..arg.len()].clone())
+priv fn parse_delete(args: Vec<str>) -> Command fails { ParseError } {
+    let parsed = parse_arguments("delete", args, ["user"], ["yes"])?
+    parsed.expect_operands(["<REPO_NAME>"])?
+    .Delete {
+        repo_name: parsed.operands[0].clone()
+        user: parsed.required_user()?
+        yes: parsed.options.contains("yes")
     }
-    .None
+}
+
+priv fn parse_rename(args: Vec<str>) -> Command fails { ParseError } {
+    let parsed = parse_arguments("rename", args, ["user"], ["yes"])?
+    parsed.expect_operands(["<OLD_NAME>", "<NEW_NAME>"])?
+    .Rename {
+        old_name: parsed.operands[0].clone()
+        new_name: parsed.operands[1].clone()
+        user: parsed.required_user()?
+        yes: parsed.options.contains("yes")
+    }
 }
 
 priv fn parse_help(args: Vec<str>) -> Command fails { ParseError } {
     if args.is_empty() {
-        return Command.Help { topic: .None }
+        return .Help { topic: .None }
     }
-    if args.len() > 1 {
-        fail ParseError { message: "unexpected argument '${args[1]}' for 'help'" }
-    }
-    let topic = args[0].clone()
-    if topic == "-h" || topic == "--help" {
-        return Command.Help { topic: .Some("help") }
-    }
-    if !is_known_subcommand(topic) {
+    let parsed = parse_arguments("help", args, [], [])?
+    parsed.expect_operands(["<COMMAND>"])?
+    let topic = parsed.operands[0].clone()
+    if command_help(topic) is .None {
         fail ParseError { message: "unknown subcommand '$topic' for 'help'" }
     }
-    Command.Help { topic: .Some(move topic) }
+    .Help { topic: .Some(move topic) }
 }
 
-priv fn parse_status(args: Vec<str>) -> Command fails { ParseError } {
-    let remote = "origin"
+priv fn is_git_url(repo: str) -> bool {
+    repo.contains(":") || repo.starts_with("/") || repo.starts_with("./") || repo.starts_with("../")
+}
+
+priv fn repo_name_from_url(url: str) -> str {
+    let start = std.text.rskip_bytes(url, url.len(), { b => b != '/' && b != ':' })
+    let base = url[start..url.len()].clone()
+    std.text.strip_suffix(base, ".git") ?? base
+}
+
+/// Arguments of one subcommand. `options` is keyed by long name without dashes; flags map to "".
+priv struct Arguments {
+    command: str
+    operands: Vec<str>
+    options: Map<str, str>
+}
+
+priv fn Arguments.expect_operands(parsed: Arguments, names: Vec<str>) fails { ParseError } {
+    if parsed.operands.len() > names.len() {
+        fail ParseError { message: "unexpected argument '${parsed.operands[names.len()]}' for '${parsed.command}'" }
+    }
+    for i in 0..names.len() {
+        if i >= parsed.operands.len() || parsed.operands[i].is_empty() {
+            fail ParseError { message: "missing required argument ${names[i]} for '${parsed.command}'" }
+        }
+    }
+}
+
+priv fn Arguments.required_user(parsed: Arguments) -> str fails { ParseError } {
+    let .Some(user) = parsed.options.lookup("user") else {
+        fail ParseError { message: "missing required option --user <USER> for '${parsed.command}'" }
+    }
+    user
+}
+
+priv fn wants_help(args: Vec<str>) -> bool {
+    for arg in args {
+        if arg == "--" {
+            return false
+        }
+        if arg == "-h" || arg == "--help" {
+            return true
+        }
+    }
+    false
+}
+
+/// Splits `args` into operands and options. Each option also accepts its first letter as short form.
+priv fn parse_arguments(
+    command: str,
+    args: Vec<str>,
+    value_options: Vec<str>,
+    flags: Vec<str>,
+) -> Arguments fails { ParseError } {
+    let parsed = Arguments { command: command.clone(), operands: [], options: Map.new() }
+    let operands_only = false
     let i: u64 = 0
     while i < args.len() {
-        let a = args[i].clone()
-        if a == "-h" || a == "--help" {
-            return Command.Help { topic: .Some("status") }
-        }
-        if a == "-r" || a == "--remote" {
-            let (val, next_i) = take_option_value(args, i, a)?
-            remote = move val
-            i = next_i
+        let arg = args[i].clone()
+        i += 1
+        if operands_only || !arg.starts_with("-") {
+            // Shell completion adds a trailing slash to directory names.
+            parsed.operands.push(arg[0..std.text.rskip_bytes(arg, arg.len(), { b => b == '/' })].clone())
             continue
         }
-        if strip_eq_opt(a, "--remote=") is .Some(val) {
-            remote = move val
-            i += 1
+        if arg == "--" {
+            operands_only = true
             continue
         }
-        if strip_eq_opt(a, "-r=") is .Some(val) {
-            remote = move val
-            i += 1
+        if find_option(flags, arg) is .Some(flag) {
+            parsed.options.insert(flag.clone(), "")
             continue
         }
-        fail ParseError { message: "unexpected argument '$a' for 'status'" }
-    }
-    Command.Status { remote: move remote }
-}
-
-priv fn parse_init(args: Vec<str>) -> Command fails { ParseError } {
-    let name: Option<str> = .None
-    let positional_only = false
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i].clone()
-        if !positional_only {
-            if a == "--" {
-                positional_only = true
-                i += 1
-                continue
-            }
-            if a == "-h" || a == "--help" {
-                return Command.Help { topic: .Some("init") }
-            }
-            if a.starts_with("-") {
-                fail ParseError { message: "unknown option '$a' for 'init'" }
-            }
+        let equals = arg.find("=") ?? arg.len()
+        let .Some(option) = find_option(value_options, arg[0..equals]) else {
+            fail ParseError { message: "unknown option '$arg' for '$command'" }
         }
-        if name is .None {
-            name = .Some(move a)
-        } else {
-            fail ParseError { message: "unexpected argument '$a' for 'init'" }
+        if equals < arg.len() {
+            parsed.options.insert(option.clone(), arg[(equals + 1)..arg.len()].clone())
+            continue
         }
+        if i == args.len() {
+            fail ParseError { message: "option '$arg' requires a value" }
+        }
+        parsed.options.insert(option.clone(), args[i].clone())
         i += 1
     }
-    let .Some(n) = name else {
-        fail ParseError { message: "missing required argument <NAME> for 'init'" }
-    }
-    Command.Init { name: move n }
+    parsed
 }
 
-priv fn is_git_url(spec: str) -> bool {
-    spec.contains("://")
-        || spec.starts_with("git@")
-        || spec.starts_with("/")
-        || spec.starts_with("./")
-        || spec.starts_with("../")
-        || spec.contains(":")
-}
-
-priv fn derive_repo_name(spec: str) -> str {
-    let end = spec.len()
-    while end > 0 && spec.byte(end - 1) == '/' {
-        end -= 1
-    }
-    let trimmed = spec[0..end].clone()
-    let start: u64 = 0
-    for i in 0..trimmed.len() {
-        let b = trimmed.byte(i)
-        if b == '/' || b == ':' {
-            start = i + 1
+priv fn find_option(names: Vec<str>, arg: str) -> Option<str> {
+    for name in names {
+        if arg == "--$name" || arg == "-${name[0..1]}" {
+            return .Some(name.clone())
         }
     }
-    let base = trimmed[start..trimmed.len()].clone()
-    if base.ends_with(".git") && base.len() > 4 {
-        return base[0..(base.len() - 4)].clone()
-    }
-    base
-}
-
-priv fn parse_add(args: Vec<str>) -> Command fails { ParseError } {
-    let repo: Option<str> = .None
-    let user: Option<str> = .None
-    let use_https = false
-    let positional_only = false
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i].clone()
-        if !positional_only {
-            if a == "--" {
-                positional_only = true
-                i += 1
-                continue
-            }
-            if a == "-h" || a == "--help" {
-                return Command.Help { topic: .Some("add") }
-            }
-            if a == "--https" {
-                use_https = true
-                i += 1
-                continue
-            }
-            if a == "-u" || a == "--user" {
-                let (val, next_i) = take_option_value(args, i, a)?
-                user = .Some(move val)
-                i = next_i
-                continue
-            }
-            if strip_eq_opt(a, "--user=") is .Some(val) {
-                user = .Some(move val)
-                i += 1
-                continue
-            }
-            if strip_eq_opt(a, "-u=") is .Some(val) {
-                user = .Some(move val)
-                i += 1
-                continue
-            }
-            if a.starts_with("-") {
-                fail ParseError { message: "unknown option '$a' for 'add'" }
-            }
-        }
-        if repo is .None {
-            repo = .Some(move a)
-        } else {
-            fail ParseError { message: "unexpected argument '$a' for 'add'" }
-        }
-        i += 1
-    }
-    let .Some(spec) = repo else {
-        fail ParseError { message: "missing required argument <REPO_NAME> for 'add'" }
-    }
-    if is_git_url(spec) {
-        let repo_name = derive_repo_name(spec)
-        if repo_name.is_empty() {
-            fail ParseError { message: "cannot derive repository name from '$spec'" }
-        }
-        return Command.Add { repo_name: move repo_name, url: move spec }
-    }
-    let .Some(u) = user else {
-        fail ParseError { message: "missing required option --user <USER> for 'add' (or pass a full repository URL)" }
-    }
-    let url = if use_https {
-        "https://github.com/$u/$spec.git"
-    } else {
-        "git@github.com:$u/$spec.git"
-    }
-    Command.Add { repo_name: move spec, url: move url }
-}
-
-priv fn parse_create(args: Vec<str>) -> Command fails { ParseError } {
-    let repo: Option<str> = .None
-    let template: Option<str> = .None
-    let user: Option<str> = .None
-    let yes = false
-    let positional_only = false
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i].clone()
-        if !positional_only {
-            if a == "--" {
-                positional_only = true
-                i += 1
-                continue
-            }
-            if a == "-h" || a == "--help" {
-                return Command.Help { topic: .Some("create") }
-            }
-            if a == "-y" || a == "--yes" {
-                yes = true
-                i += 1
-                continue
-            }
-            if a == "-u" || a == "--user" {
-                let (val, next_i) = take_option_value(args, i, a)?
-                user = .Some(move val)
-                i = next_i
-                continue
-            }
-            if strip_eq_opt(a, "--user=") is .Some(val) {
-                user = .Some(move val)
-                i += 1
-                continue
-            }
-            if strip_eq_opt(a, "-u=") is .Some(val) {
-                user = .Some(move val)
-                i += 1
-                continue
-            }
-            if a == "-t" || a == "--template" {
-                let (val, next_i) = take_option_value(args, i, a)?
-                template = .Some(move val)
-                i = next_i
-                continue
-            }
-            if strip_eq_opt(a, "--template=") is .Some(val) {
-                template = .Some(move val)
-                i += 1
-                continue
-            }
-            if strip_eq_opt(a, "-t=") is .Some(val) {
-                template = .Some(move val)
-                i += 1
-                continue
-            }
-            if a.starts_with("-") {
-                fail ParseError { message: "unknown option '$a' for 'create'" }
-            }
-        }
-        if repo is .None {
-            repo = .Some(move a)
-        } else if template is .None {
-            template = .Some(move a)
-        } else {
-            fail ParseError { message: "unexpected argument '$a' for 'create'" }
-        }
-        i += 1
-    }
-    let .Some(r) = repo else {
-        fail ParseError { message: "missing required argument <REPO_NAME> for 'create'" }
-    }
-    let .Some(tpl) = template else {
-        fail ParseError { message: "missing required argument <TEMPLATE> (or --template <PATH>) for 'create'" }
-    }
-    let .Some(u) = user else {
-        fail ParseError { message: "missing required option --user <USER> for 'create'" }
-    }
-    Command.Create { repo_name: move r, template: move tpl, user: move u, yes }
-}
-
-priv fn parse_remove(args: Vec<str>) -> Command fails { ParseError } {
-    let repo: Option<str> = .None
-    let positional_only = false
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i].clone()
-        if !positional_only {
-            if a == "--" {
-                positional_only = true
-                i += 1
-                continue
-            }
-            if a == "-h" || a == "--help" {
-                return Command.Help { topic: .Some("remove") }
-            }
-            if a.starts_with("-") {
-                fail ParseError { message: "unknown option '$a' for 'remove'" }
-            }
-        }
-        if repo is .None {
-            repo = .Some(move a)
-        } else {
-            fail ParseError { message: "unexpected argument '$a' for 'remove'" }
-        }
-        i += 1
-    }
-    let .Some(r) = repo else {
-        fail ParseError { message: "missing required argument <REPO_NAME> for 'remove'" }
-    }
-    Command.Remove { repo_name: move r }
-}
-
-priv fn parse_delete(args: Vec<str>) -> Command fails { ParseError } {
-    let repo: Option<str> = .None
-    let user: Option<str> = .None
-    let yes = false
-    let positional_only = false
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i].clone()
-        if !positional_only {
-            if a == "--" {
-                positional_only = true
-                i += 1
-                continue
-            }
-            if a == "-h" || a == "--help" {
-                return Command.Help { topic: .Some("delete") }
-            }
-            if a == "-y" || a == "--yes" {
-                yes = true
-                i += 1
-                continue
-            }
-            if a == "-u" || a == "--user" {
-                let (val, next_i) = take_option_value(args, i, a)?
-                user = .Some(move val)
-                i = next_i
-                continue
-            }
-            if strip_eq_opt(a, "--user=") is .Some(val) {
-                user = .Some(move val)
-                i += 1
-                continue
-            }
-            if strip_eq_opt(a, "-u=") is .Some(val) {
-                user = .Some(move val)
-                i += 1
-                continue
-            }
-            if a.starts_with("-") {
-                fail ParseError { message: "unknown option '$a' for 'delete'" }
-            }
-        }
-        if repo is .None {
-            repo = .Some(move a)
-        } else {
-            fail ParseError { message: "unexpected argument '$a' for 'delete'" }
-        }
-        i += 1
-    }
-    let .Some(r) = repo else {
-        fail ParseError { message: "missing required argument <REPO_NAME> for 'delete'" }
-    }
-    let .Some(u) = user else {
-        fail ParseError { message: "missing required option --user <USER> for 'delete'" }
-    }
-    Command.Delete { repo_name: move r, user: move u, yes }
-}
-
-priv fn parse_rename(args: Vec<str>) -> Command fails { ParseError } {
-    let old_name: Option<str> = .None
-    let new_name: Option<str> = .None
-    let user: Option<str> = .None
-    let yes = false
-    let positional_only = false
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i].clone()
-        if !positional_only {
-            if a == "--" {
-                positional_only = true
-                i += 1
-                continue
-            }
-            if a == "-h" || a == "--help" {
-                return Command.Help { topic: .Some("rename") }
-            }
-            if a == "-y" || a == "--yes" {
-                yes = true
-                i += 1
-                continue
-            }
-            if a == "-u" || a == "--user" {
-                let (val, next_i) = take_option_value(args, i, a)?
-                user = .Some(move val)
-                i = next_i
-                continue
-            }
-            if strip_eq_opt(a, "--user=") is .Some(val) {
-                user = .Some(move val)
-                i += 1
-                continue
-            }
-            if strip_eq_opt(a, "-u=") is .Some(val) {
-                user = .Some(move val)
-                i += 1
-                continue
-            }
-            if a.starts_with("-") {
-                fail ParseError { message: "unknown option '$a' for 'rename'" }
-            }
-        }
-        if old_name is .None {
-            old_name = .Some(move a)
-        } else if new_name is .None {
-            new_name = .Some(move a)
-        } else {
-            fail ParseError { message: "unexpected argument '$a' for 'rename'" }
-        }
-        i += 1
-    }
-    let .Some(old_n) = old_name else {
-        fail ParseError { message: "missing required argument <OLD_NAME> for 'rename'" }
-    }
-    let .Some(new_n) = new_name else {
-        fail ParseError { message: "missing required argument <NEW_NAME> for 'rename'" }
-    }
-    let .Some(u) = user else {
-        fail ParseError { message: "missing required option --user <USER> for 'rename'" }
-    }
-    Command.Rename { old_name: move old_n, new_name: move new_n, user: move u, yes }
+    .None
 }

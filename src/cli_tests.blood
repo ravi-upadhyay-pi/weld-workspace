@@ -19,7 +19,7 @@ test "parses all subcommands and flag styles" {
     assert wsu.cli.parse_args(["add", "git@github.com:alice/rules-blood.git"])?
         == wsu.cli.Command.Add { repo_name: "rules-blood", url: "git@github.com:alice/rules-blood.git" }
     assert wsu.cli.parse_args(["add", "https://github.com/alice/rules-rolldown/"])?
-        == wsu.cli.Command.Add { repo_name: "rules-rolldown", url: "https://github.com/alice/rules-rolldown/" }
+        == wsu.cli.Command.Add { repo_name: "rules-rolldown", url: "https://github.com/alice/rules-rolldown" }
     assert wsu.cli.parse_args(["add", "/tmp/repos/shared-lib.git"])?
         == wsu.cli.Command.Add { repo_name: "shared-lib", url: "/tmp/repos/shared-lib.git" }
 
@@ -78,4 +78,13 @@ test "invalid arguments produce ParseError" {
 
     let r7 = try wsu.cli.parse_args(["init", "ws", "--user", "alice"])
     assert r7.is_err()
+}
+
+test "directory arguments completed by the shell lose their trailing slash" {
+    assert wsu.cli.parse_args(["remove", "rules-blood/"])? == wsu.cli.Command.Remove { repo_name: "rules-blood" }
+    assert (try wsu.cli.parse_args(["remove", ""])).is_err()
+}
+
+test "arguments after a double dash are never options" {
+    assert wsu.cli.parse_args(["remove", "--", "-h"])? == wsu.cli.Command.Remove { repo_name: "-h" }
 }
