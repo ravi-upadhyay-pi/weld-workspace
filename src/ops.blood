@@ -359,10 +359,10 @@ priv fn wire_handlers_remove(
             info_line("Removed Bazel override for '$repo_name' from workspace MODULE.bazel.")?
         }
     }
-    if wsu.buck2.is_repo(root, repo_name) || wsu.buck2.has_workspace_entry(root, repo_name)? {
-        let removed = wsu.buck2.remove_from_workspace(root, repo_name)?
-        if removed {
-            info_line("Removed Buck2 cell override for '$repo_name' from workspace .buckconfig.")?
+    if wsu.buck2.remove_from_workspace(root, repo_name)? is .Some(leftovers) {
+        info_line("Removed Buck2 cell override for '$repo_name' from workspace .buckconfig.")?
+        if !leftovers.is_empty() {
+            info_line("Note: .buckconfig still refers to '$repo_name' in: ${std.text.join(leftovers, ", ")}. Update these by hand.")?
         }
     }
 }
@@ -382,11 +382,8 @@ priv fn add_buck2_with_log(
     root: str,
     repo_name: str,
 ) needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
-    let outcome = wsu.buck2.add_to_workspace(root, repo_name)?
-    info_line("Added Buck2 cell '${outcome.cell_name}' ($repo_name) to workspace .buckconfig.")?
-    if outcome.created_root {
-        info_line("Created workspace .buckconfig (did not exist before).")?
-    }
+    let cell_name = wsu.buck2.add_to_workspace(root, repo_name)?
+    info_line("Added Buck2 cell '$cell_name' ($repo_name) to workspace .buckconfig.")?
 }
 
 priv fn copy_dir_contents(
