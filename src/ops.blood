@@ -353,11 +353,8 @@ priv fn wire_handlers_remove(
     root: str,
     repo_name: str,
 ) needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
-    if wsu.bazel.is_repo(root, repo_name) || wsu.bazel.has_workspace_entry(root, repo_name)? {
-        let removed = wsu.bazel.remove_from_workspace(root, repo_name)?
-        if removed {
-            info_line("Removed Bazel override for '$repo_name' from workspace MODULE.bazel.")?
-        }
+    if wsu.bazel.remove_from_workspace(root, repo_name)? {
+        info_line("Removed Bazel override for '$repo_name' from workspace MODULE.bazel.")?
     }
     if wsu.buck2.remove_from_workspace(root, repo_name)? is .Some(leftovers) {
         info_line("Removed Buck2 cell override for '$repo_name' from workspace .buckconfig.")?
@@ -371,11 +368,8 @@ priv fn add_bazel_with_log(
     root: str,
     repo_name: str,
 ) needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
-    let outcome = wsu.bazel.add_to_workspace(root, repo_name)?
-    info_line("Added Bazel module '${outcome.module_name}' ($repo_name) to workspace MODULE.bazel.")?
-    if outcome.created_root {
-        info_line("Created workspace MODULE.bazel (did not exist before).")?
-    }
+    let module_name = wsu.bazel.add_to_workspace(root, repo_name)?
+    info_line("Added Bazel module '$module_name' ($repo_name) to workspace MODULE.bazel.")?
 }
 
 priv fn add_buck2_with_log(
