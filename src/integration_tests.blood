@@ -81,7 +81,6 @@ exit 0
 
 priv struct FakeGh {
     root: str
-    bin_dir: str
     gh_bin: str
     log_file: str
     state_file: str
@@ -95,10 +94,9 @@ priv fn setup_fake_gh(base: str) -> FakeGh needs { std.sys.Env, std.sys.Fs, std.
     let state_file = std.path.join(root, "gh-state")
     let script = std.path.join(bin_dir, "gh")
     std.sys.write_text(script, FAKE_GH_SCRIPT)?
-    let _ = wsu.process.run_checked(wsu.process.ExecEnv.default(), "chmod", ["+x", script.clone()], false)?
+    let _ = wsu.process.run(wsu.process.ExecEnv { cwd: "" }, "chmod", ["+x", script.clone()])?
     FakeGh {
         root: move root
-        bin_dir: move bin_dir
         gh_bin: move script
         log_file: move log_file
         state_file: move state_file
@@ -139,7 +137,6 @@ priv fn test_exec(workdir: str, fake: FakeGh) -> wsu.process.ExecEnv {
     wsu.process.ExecEnv {
         cwd: workdir.clone()
         extra_env: move extra
-        path_prefix: .Some(fake.bin_dir.clone())
         bin_overrides: [wsu.process.EnvVar { key: "gh", value: fake.gh_bin.clone() }]
     }
 }
@@ -184,8 +181,7 @@ priv fn run_git(
     fake: FakeGh,
     args: Vec<str>,
 ) -> str needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
-    let res = wsu.process.run_checked(test_exec(workdir, fake), "git", args, true)?
-    res.stdout
+    wsu.process.run(test_exec(workdir, fake), "git", args)?
 }
 
 priv fn write_bazel_template(base: str, module_name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -450,6 +446,7 @@ test "bazel delete rename custom module name and missing dir cleanup" {
             [("MODULE.bazel", "module(name = \"acme_core\", version = \"0.2.0\")\n")],
             fake,
         )?
+        let _ = wsu.process.run(test_exec(base, fake), "gh", ["repo", "create", "testuser/core-repo"])?
         let _ = run_wsu_ok(ws, fake, ["add", core_remote])?
         let _ = run_wsu_ok(ws, fake, ["rename", "core-repo", "acme-core-repo", "--user", "testuser", "--yes"])?
         let after_custom = std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))?

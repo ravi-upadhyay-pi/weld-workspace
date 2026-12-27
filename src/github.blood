@@ -1,42 +1,29 @@
 namespace wsu.github
 
-/// Creates a private remote repository from the current directory and pushes it via `gh repo create`.
+/// Creates the private repository `<user>/<repo_name>` and pushes the repository in `exec.cwd` to it.
 pub fn create_repo(
     exec: wsu.process.ExecEnv,
     user: str,
     repo_name: str,
 ) needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
-    let args: Vec<str> = ["repo", "create", "$user/$repo_name", "--private", "--source", ".", "--push"]
-    let _ = wsu.process.run_checked(exec, "gh", args, true)?
+    let _ = wsu.process.run(exec, "gh", ["repo", "create", "$user/$repo_name", "--private", "--source", ".", "--push"])?
 }
 
-/// Deletes `<user>/<repo_name>` on GitHub via `gh repo delete`.
+/// Deletes `<user>/<repo_name>`.
 pub fn delete_repo(
     exec: wsu.process.ExecEnv,
-    repo_name: str,
     user: str,
+    repo_name: str,
 ) needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
-    let args: Vec<str> = ["repo", "delete", "$user/$repo_name", "--yes"]
-    let _ = wsu.process.run_checked(exec, "gh", args, false)?
+    let _ = wsu.process.run(exec, "gh", ["repo", "delete", "$user/$repo_name", "--yes"])?
 }
 
-/// Renames the remote repository for a checked-out repo located at `new_name`.
-pub fn rename_repo_local(
+/// Renames `<user>/<old_name>` to `<user>/<new_name>`.
+pub fn rename_repo(
     exec: wsu.process.ExecEnv,
-    new_name: str,
-) needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
-    let repo_exec = exec.with_subdir(new_name)
-    let args: Vec<str> = ["repo", "rename", new_name.clone(), "--yes"]
-    let _ = wsu.process.run_checked(repo_exec, "gh", args, false)?
-}
-
-/// Renames a remote repository directly without a local checkout.
-pub fn rename_repo_remote(
-    exec: wsu.process.ExecEnv,
+    user: str,
     old_name: str,
     new_name: str,
-    user: str,
 ) needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
-    let args: Vec<str> = ["repo", "rename", "-R", "$user/$old_name", new_name.clone(), "--yes"]
-    let _ = wsu.process.run_checked(exec, "gh", args, false)?
+    let _ = wsu.process.run(exec, "gh", ["repo", "rename", "-R", "$user/$old_name", new_name.clone(), "--yes"])?
 }

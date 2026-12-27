@@ -64,21 +64,6 @@ priv struct ScannedString {
     next: u64
 }
 
-priv fn join_root(root: str, rel: str) -> str {
-    if root.is_empty() {
-        return rel.clone()
-    }
-    std.path.join(root, rel)
-}
-
-priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.exists(path)?
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
 priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
         .Some(std.sys.Fs.read_text(path)?)
@@ -87,34 +72,14 @@ priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-priv fn read_text_checked(path: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { kind, path: p } => fail wsu.error.msg("failed to read '$p': ${kind.message()}")
-        std.Malformed { .. } => fail wsu.error.msg("invalid UTF-8 in '$path'")
-    }
-}
-
-priv fn write_text_checked(path: str, text: str) needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    try {
-        std.sys.write_text(path, text)?
-    } catch {
-        e => fail wsu.error.from_io("failed to write '$path'", e)
-    }
-}
-
 /// Returns true when `<root>/<repo_name>/MODULE.bazel` exists.
 pub fn is_repo(root: str, repo_name: str) -> bool needs { std.sys.Fs } {
-    path_exists(std.path.join(join_root(root, repo_name), MODULE_BAZEL))
+    wsu.workspace.path_exists(std.path.join(std.path.join(root, repo_name), MODULE_BAZEL))
 }
 
 /// Returns all active `local_path_override` entries in `<root>/MODULE.bazel`.
-pub fn workspace_overrides(root: str) -> Vec<BazelOverride> needs { std.sys.Fs } {
-    let .Some(content) = read_text_opt(join_root(root, MODULE_BAZEL)) else {
-        return []
-    }
-    parse_workspace_overrides(content)
+pub fn workspace_overrides(root: str) -> Vec<BazelOverride> needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    parse_workspace_overrides(wsu.workspace.read_text_or_empty(std.path.join(root, MODULE_BAZEL))?)
 }
 
 /// Parses all active `local_path_override` entries from `MODULE.bazel` source text.
@@ -133,10 +98,13 @@ pub fn parse_workspace_overrides(content: str) -> Vec<BazelOverride> {
 }
 
 /// Returns true when the workspace root `MODULE.bazel` has an override targeting `repo_name`.
-pub fn has_workspace_entry(root: str, repo_name: str) -> bool needs { std.sys.Fs } {
-    let target = normalize_rel_path(repo_name)
-    for entry in workspace_overrides(root) {
-        if normalize_rel_path(entry.path) == target {
+pub fn has_workspace_entry(
+    root: str,
+    repo_name: str,
+) -> bool needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let target = wsu.workspace.normalize_rel_path(repo_name)
+    for entry in workspace_overrides(root)? {
+        if wsu.workspace.normalize_rel_path(entry.path) == target {
             return true
         }
     }
@@ -148,20 +116,20 @@ pub fn add_to_workspace(
     root: str,
     repo_name: str,
 ) -> AddOutcome needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let pkg_manifest = std.path.join(join_root(root, repo_name), MODULE_BAZEL)
-    if !path_exists(pkg_manifest) {
+    let pkg_manifest = std.path.join(std.path.join(root, repo_name), MODULE_BAZEL)
+    if !wsu.workspace.path_exists(pkg_manifest) {
         fail wsu.error.msg("Package '$repo_name' does not have a MODULE.bazel file")
     }
-    let pkg_content = read_text_checked(pkg_manifest)?
+    let pkg_content = wsu.workspace.read_text(pkg_manifest)?
     let meta = match parse_module_metadata(pkg_content) {
         .Some(m) => move m
         .None => ModuleMeta { name: sanitize_module_name(repo_name), version: .None }
     }
-    let root_manifest = join_root(root, MODULE_BAZEL)
-    let workspace_missing = !path_exists(root_manifest)
+    let root_manifest = std.path.join(root, MODULE_BAZEL)
+    let workspace_missing = !wsu.workspace.path_exists(root_manifest)
     let root_content = read_or_init_workspace_module(root)?
     let updated = add_override_to_content(root_content, meta, repo_name)
-    write_text_checked(root_manifest, updated)?
+    wsu.workspace.write_text(root_manifest, updated)?
     AddOutcome { module_name: meta.name.clone(), created_root: workspace_missing }
 }
 
@@ -170,20 +138,20 @@ pub fn remove_from_workspace(
     root: str,
     repo_name: str,
 ) -> bool needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let root_manifest = join_root(root, MODULE_BAZEL)
-    if !path_exists(root_manifest) {
+    let root_manifest = std.path.join(root, MODULE_BAZEL)
+    if !wsu.workspace.path_exists(root_manifest) {
         return false
     }
-    let pkg_manifest = std.path.join(join_root(root, repo_name), MODULE_BAZEL)
+    let pkg_manifest = std.path.join(std.path.join(root, repo_name), MODULE_BAZEL)
     let target_modules: Set<str> = Set.new()
     if read_text_opt(pkg_manifest) is .Some(pkg_content) {
         if parse_module_metadata(pkg_content) is .Some(meta) {
             let _ = target_modules.insert(meta.name.clone())
         }
     }
-    let root_content = read_text_checked(root_manifest)?
+    let root_content = wsu.workspace.read_text(root_manifest)?
     let updated = remove_override_from_content(root_content, repo_name, target_modules)
-    write_text_checked(root_manifest, updated)?
+    wsu.workspace.write_text(root_manifest, updated)?
     true
 }
 
@@ -192,11 +160,11 @@ pub fn set_package_name(
     root: str,
     package_name: str,
 ) needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let manifest_path = std.path.join(join_root(root, package_name), MODULE_BAZEL)
-    let content = read_text_checked(manifest_path)?
+    let manifest_path = std.path.join(std.path.join(root, package_name), MODULE_BAZEL)
+    let content = wsu.workspace.read_text(manifest_path)?
     let module_name = sanitize_module_name(package_name)
     let updated = update_module_name_in_content(content, module_name)
-    write_text_checked(manifest_path, updated)?
+    wsu.workspace.write_text(manifest_path, updated)?
 }
 
 /// Renames `module(name = ...)` in `<root>/<new_name>/MODULE.bazel` only if it matched `old_name`.
@@ -205,11 +173,11 @@ pub fn rename_package(
     old_name: str,
     new_name: str,
 ) needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let manifest_path = std.path.join(join_root(root, new_name), MODULE_BAZEL)
-    if !path_exists(manifest_path) {
+    let manifest_path = std.path.join(std.path.join(root, new_name), MODULE_BAZEL)
+    if !wsu.workspace.path_exists(manifest_path) {
         return
     }
-    let content = read_text_checked(manifest_path)?
+    let content = wsu.workspace.read_text(manifest_path)?
     let .Some(meta) = parse_module_metadata(content) else {
         return
     }
@@ -219,11 +187,11 @@ pub fn rename_package(
 }
 
 priv fn read_or_init_workspace_module(root: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let root_manifest = join_root(root, MODULE_BAZEL)
-    if !path_exists(root_manifest) {
+    let root_manifest = std.path.join(root, MODULE_BAZEL)
+    if !wsu.workspace.path_exists(root_manifest) {
         return default_workspace_module(root)
     }
-    let content = read_text_checked(root_manifest)?
+    let content = wsu.workspace.read_text(root_manifest)?
     if content.trim().is_empty() {
         return default_workspace_module(root)
     }
@@ -266,7 +234,7 @@ pub fn remove_override_from_content(
     repo_name: str,
     known_modules: Set<str>,
 ) -> str {
-    let norm_repo = normalize_rel_path(repo_name)
+    let norm_repo = wsu.workspace.normalize_rel_path(repo_name)
     let target_modules: Set<str> = Set.new()
     for m in known_modules.items_view() {
         let _ = target_modules.insert(m.clone())
@@ -274,7 +242,7 @@ pub fn remove_override_from_content(
     for call in parse_top_level_calls(content) {
         if call.func == "local_path_override" {
             if call.arg_value("path") is .Some(p) {
-                if normalize_rel_path(p) == norm_repo {
+                if wsu.workspace.normalize_rel_path(p) == norm_repo {
                     if call.arg_value("module_name") is .Some(mod_name) {
                         let _ = target_modules.insert(move mod_name)
                     }
@@ -416,7 +384,7 @@ priv fn remove_unmanaged_local_overrides(
     for call in parse_top_level_calls(content) {
         if call.func == "local_path_override" {
             let path_matches = match call.arg_value("path") {
-                .Some(p) => normalize_rel_path(p) == norm_repo
+                .Some(p) => wsu.workspace.normalize_rel_path(p) == norm_repo
                 .None => false
             }
             let mod_matches = match call.arg_value("module_name") {
@@ -436,12 +404,12 @@ priv fn strip_managed_entries(
     repo_name: str,
     target_modules: Set<str>,
 ) -> str {
-    let norm_repo = normalize_rel_path(repo_name)
+    let norm_repo = wsu.workspace.normalize_rel_path(repo_name)
     let spans: Vec<(u64, u64)> = []
     for call in parse_top_level_calls(managed_body) {
         let should_remove = if call.func == "local_path_override" {
             let path_matches = match call.arg_value("path") {
-                .Some(p) => normalize_rel_path(p) == norm_repo
+                .Some(p) => wsu.workspace.normalize_rel_path(p) == norm_repo
                 .None => false
             }
             let mod_matches = match call.arg_value("module_name") {
@@ -601,51 +569,7 @@ pub fn update_module_name_in_content(content: str, module_name: str) -> str {
 
 /// Normalizes a raw name into a valid Bzlmod module name matching `[a-z]([a-z0-9._-]*[a-z0-9])?`.
 pub fn sanitize_module_name(raw: str) -> str {
-    let cleaned = std.text.Builder.with_capacity(raw.len())
-    for i in 0..raw.len() {
-        let b = std.text.ascii_lower(raw.byte(i))
-        if b < 128
-            && (std.text.is_ascii_lower(b)
-                || std.text.is_ascii_digit(b)
-                || b == '.'
-                || b == '_'
-                || b == '-')
-        {
-            cleaned.push_byte(b)
-        } else {
-            cleaned.push_byte('_')
-        }
-    }
-    let s = cleaned.finish()
-    let start: u64 = 0
-    while start < s.len() && !std.text.is_ascii_lower(s.byte(start)) {
-        start += 1
-    }
-    let end = s.len()
-    while end > start
-        && !std.text.is_ascii_lower(s.byte(end - 1))
-        && !std.text.is_ascii_digit(s.byte(end - 1))
-    {
-        end -= 1
-    }
-    if start >= end {
-        return "workspace"
-    }
-    s[start..end].clone()
-}
-
-/// Normalizes a relative workspace path by trimming whitespace, leading `./`, and trailing `/`.
-pub fn normalize_rel_path(path: str) -> str {
-    let s = path.trim()
-    let start: u64 = 0
-    while start + 2 <= s.len() && s.byte(start) == '.' && s.byte(start + 1) == '/' {
-        start += 2
-    }
-    let end = s.len()
-    while end > start && s.byte(end - 1) == '/' {
-        end -= 1
-    }
-    s[start..end].clone()
+    wsu.workspace.sanitize_name(raw, "._-", "workspace")
 }
 
 /// Parses `module(name = ..., version = ...)` metadata from `MODULE.bazel` source text.
