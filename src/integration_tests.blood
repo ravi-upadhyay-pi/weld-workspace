@@ -664,7 +664,7 @@ test "error cases remote-only operations and confirmation prompt" {
         assert !std.sys.Fs.exists(std.path.join(ws, "MODULE.bazel"))?
 
         // Failures: missing submodule, existing dir on add, missing remote on add/delete/rename.
-        assert run_wsu_err(ws, fake, ["remove", "ghost"])?.contains("Submodule not found")
+        assert run_wsu_err(ws, fake, ["remove", "ghost"])?.contains("is not a submodule")
 
         std.sys.Fs.create_dir(std.path.join(ws, "occupied"))?
         let log_before = fake_gh_log(fake)?
@@ -674,5 +674,141 @@ test "error cases remote-only operations and confirmation prompt" {
         assert !run_wsu_err(ws, fake, ["add", std.path.join(base, "does-not-exist.git")])?.is_empty()
         assert run_wsu_err(ws, fake, ["delete", "ghost-remote", "--user", "testuser", "--yes"])?.contains("Could not resolve")
         assert run_wsu_err(ws, fake, ["rename", "ghost-remote", "ghost2", "--user", "testuser", "--yes"])?.contains("Could not resolve")
+    }
+}
+
+test "add works from a subdirectory of the workspace" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-subdir-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_gh(base)?
+        let remote = make_bare_repo(base, "letter-games", [(".buckconfig", "[cells]\nletter_games = .\n")], fake)?
+        let _ = run_wsu_ok(base, fake, ["init", "ws"])?
+        let ws = std.path.join(base, "ws")
+        std.sys.Fs.create_dir(std.path.join(ws, "docs"))?
+
+        let _ = run_wsu_ok(std.path.join(ws, "docs"), fake, ["add", remote])?
+
+        assert std.sys.Fs.exists(std.path.join(ws, "letter-games/.buckconfig"))?
+        assert std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?.contains("letter_games = letter-games\n")
+        assert !std.sys.Fs.exists(std.path.join(ws, "MODULE.bazel"))?
+    }
+}
+
+test "delete and rename change nothing locally when the remote refuses" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-refused-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_gh(base)?
+        let remote = make_bare_repo(base, "shared-lib", [("MODULE.bazel", "module(name = \"shared_lib\")\n")], fake)?
+        let _ = run_wsu_ok(base, fake, ["init", "ws"])?
+        let ws = std.path.join(base, "ws")
+        let _ = run_wsu_ok(ws, fake, ["add", remote])?
+        let before = std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))?
+
+        let delete_error = run_wsu_err(ws, fake, ["delete", "shared-lib", "-u", "testuser", "-y"])?
+        let rename_error = run_wsu_err(ws, fake, ["rename", "shared-lib", "new-lib", "-u", "testuser", "-y"])?
+
+        assert delete_error.contains("Could not resolve")
+        assert rename_error.contains("Could not resolve")
+        assert std.sys.Fs.exists(std.path.join(ws, "shared-lib/MODULE.bazel"))?
+        assert std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))? == before
+    }
+}
+
+test "rename leaves a working submodule that points at the new remote" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-rename-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_gh(base)?
+        let _ = run_wsu_ok(base, fake, ["init", "ws"])?
+        let ws = std.path.join(base, "ws")
+        let template = write_bazel_template(base, "template")?
+        let _ = run_wsu_ok(ws, fake, ["create", "old-lib", template, "-u", "testuser", "-y"])?
+
+        let _ = run_wsu_ok(ws, fake, ["rename", "old-lib", "new-lib", "-u", "testuser", "-y"])?
+
+        let new_lib = std.path.join(ws, "new-lib")
+        assert run_git(new_lib, fake, ["log", "--oneline"])?.contains("Initial commit")
+        assert run_git(new_lib, fake, ["remote", "get-url", "origin"])?.trim() == "https://github.com/testuser/new-lib"
+        assert !run_git(ws, fake, ["config", "--list", "--local"])?.contains("old-lib")
+        assert !std.sys.Fs.exists(std.path.join(ws, ".git/modules/old-lib"))?
+    }
+}
+
+test "create from a git checkout does not reuse its history" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-template-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_gh(base)?
+        let remote = make_bare_repo(base, "template", [("tools/run.sh", "echo hi\n")], fake)?
+        let _ = run_wsu_ok(base, fake, ["init", "ws"])?
+        let ws = std.path.join(base, "ws")
+        let _ = run_wsu_ok(ws, fake, ["add", remote])?
+        let script = std.path.join(ws, "template/tools/run.sh")
+        let _ = wsu.process.run(test_exec(ws, fake), "chmod", ["+x", script])?
+
+        let _ = run_wsu_ok(ws, fake, ["create", "app", "template", "-u", "testuser", "-y"])?
+
+        assert run_git(std.path.join(ws, "app"), fake, ["rev-list", "--count", "HEAD"])?.trim() == "1"
+        assert run_git(std.path.join(ws, "template"), fake, ["rev-list", "--count", "HEAD"])?.trim() == "1"
+        assert run_git(std.path.join(ws, "app"), fake, ["ls-files", "--stage"])?.contains("100755")
+        assert run_wsu_err(ws, fake, ["create", "nested", ".", "-u", "testuser", "-y"])?.contains("contains the new repository")
+    }
+}
+
+test "remove clears an override whose repository was never a submodule" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-stale-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_gh(base)?
+        let _ = run_wsu_ok(base, fake, ["init", "ws"])?
+        let ws = std.path.join(base, "ws")
+        std.sys.write_text(
+            std.path.join(ws, "MODULE.bazel"),
+            "module(name = \"ws\")\n\nlocal_path_override(module_name = \"gone\", path = \"gone\")\n",
+        )?
+        assert run_wsu_ok(ws, fake, ["status"])?.contains("missing  [bazel:gone]")
+
+        let _ = run_wsu_ok(ws, fake, ["remove", "gone"])?
+
+        assert std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))? == "module(name = \"ws\")\n"
+    }
+}
+
+test "status lists submodules that a fresh clone has not checked out" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-fresh-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_gh(base)?
+        let remote = make_bare_repo(base, "plain-lib", [("README.md", "# plain-lib\n")], fake)?
+        let _ = run_wsu_ok(base, fake, ["init", "ws"])?
+        let ws = std.path.join(base, "ws")
+        let _ = run_wsu_ok(ws, fake, ["add", remote])?
+        let _ = run_git(ws, fake, ["commit", "-m", "Add plain-lib"])?
+        let _ = run_git(base, fake, ["clone", ws, "clone"])?
+
+        let status = run_wsu_ok(std.path.join(base, "clone"), fake, ["status"])?
+
+        assert status.contains("plain-lib  missing")
+    }
+}
+
+test "confirmation with closed input cancels" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-eof-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_gh(base)?
+
+        let _ = run_wsu_ok(base, fake, ["delete", "precious", "-u", "testuser"])?
+
+        assert fake_gh_log(fake)?.is_empty()
     }
 }

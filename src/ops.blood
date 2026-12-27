@@ -1,426 +1,330 @@
 namespace wsu.ops
 
-priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { wsu.error.WsuError } {
-    try {
-        std.sys.Stdio.write_out(text)?
-    } catch {
-        e => fail wsu.error.from_io("failed to write to stdout", e)
-    }
-}
-
-priv fn info_line(msg: str) needs { std.sys.Stdio } fails { wsu.error.WsuError } {
-    write_stdout("$msg\n")?
-}
-
-priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        let st = std.sys.Fs.stat(path)?
-        st.kind is .Dir
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
-priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        let st = std.sys.Fs.stat(path)?
-        st.kind is .File
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
-priv fn confirm_action(message: str) -> bool needs { std.sys.Stdio } fails { wsu.error.WsuError } {
-    write_stdout("$message Continue? (Y/n): ")?
-    let reader = std.io.StdinLineReader.new(std.io.Options {})
-    let line_opt = try {
-        reader.next_line()?
-    } catch {
-        std.sys.IoError { kind, path } => fail wsu.error.msg("failed to read confirmation from '$path': ${kind.message()}")
-        std.Malformed { .. } => fail wsu.error.msg("invalid UTF-8 on stdin")
-        std.io.TooLong { .. } => fail wsu.error.msg("confirmation input line too long")
-    }
-    let .Some(line) = line_opt else {
-        return true
-    }
-    let trimmed = line.trim()
-    trimmed.is_empty() || std.text.eq_ignore_ascii_case(trimmed, "y")
-}
-
-/// Dispatches a parsed CLI command against `exec`.
+/// Runs a parsed command.
 pub fn execute(
     exec: wsu.process.ExecEnv,
-    cmd: wsu.cli.Command,
+    command: wsu.cli.Command,
 ) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
-    match cmd {
-        .Add { repo_name, url } => handle_add(exec, repo_name, url)?
-        .Create { repo_name, template, user, yes } => handle_create(exec, repo_name, template, user, yes)?
-        .Delete { repo_name, user, yes } => handle_delete(exec, repo_name, user, yes)?
-        .Rename { old_name, new_name, user, yes } => handle_rename(exec, old_name, new_name, user, yes)?
-        .Remove { repo_name } => handle_remove(exec, repo_name)?
-        .Status { remote } => handle_status(exec, remote)?
-        .Init { name } => handle_init(exec, name)?
+    match command {
+        .Add { repo_name, url } => add(exec, repo_name, url)?
+        .Create { repo_name, template, user, yes } => create(exec, repo_name, template, user, yes)?
+        .Delete { repo_name, user, yes } => delete(exec, repo_name, user, yes)?
+        .Rename { old_name, new_name, user, yes } => rename(exec, old_name, new_name, user, yes)?
+        .Remove { repo_name } => remove(exec, repo_name)?
+        .Status { remote } => write_stdout(wsu.git.status_text(workspace_of(exec)?, remote)?)?
+        .Init { name } => init(exec, name)?
         .Help { topic } => write_stdout(wsu.cli.help_text(topic))?
         .Version => write_stdout(wsu.cli.version_text())?
     }
 }
 
-priv fn is_local_git_url(url: str) -> bool {
-    url.starts_with("/")
-        || url.starts_with("./")
-        || url.starts_with("../")
-        || url.starts_with("file://")
+priv fn init(
+    exec: wsu.process.ExecEnv,
+    name: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
+    if wsu.git.working_tree_root(exec) is .Some(_) {
+        fail wsu.error.msg("This command must be run outside of a git repository.")
+    }
+    require_absent(exec, name)?
+    info_line("Initializing workspace '$name'...")?
+    let workspace = exec.with_cwd(exec.path(name))
+    wsu.workspace.create_dir(workspace.cwd)?
+    wsu.workspace.write_text(workspace.path("README.md"), "# $name\n")?
+    git(workspace, ["init", "-b", "main"])?
+    git(workspace, ["add", "README.md"])?
+    git(workspace, ["commit", "-m", "Initial workspace commit"])?
+    info_line("Success.")?
 }
 
-/// Adds an existing Git repository as a submodule using plain `git` and wires Bazel/Buck2 overrides.
-pub fn handle_add(
+priv fn add(
     exec: wsu.process.ExecEnv,
     repo_name: str,
     url: str,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
-    if wsu.git.working_tree_root(exec) is .None {
-        fail wsu.error.msg("This command must be run inside a git repository (workspace).")
-    }
-    if wsu.workspace.path_exists(exec.path(repo_name)) {
-        fail wsu.error.msg("Directory '$repo_name' already exists.")
-    }
+    let workspace = workspace_of(exec)?
+    require_absent(workspace, repo_name)?
     info_line("Adding submodule '$repo_name' from '$url'...")?
-    let add_args: Vec<str> = if is_local_git_url(url) {
-        ["-c", "protocol.file.allow=always", "submodule", "add", url.clone(), repo_name.clone()]
-    } else {
-        ["submodule", "add", url.clone(), repo_name.clone()]
-    }
-    let _ = wsu.process.run(exec, "git", add_args)?
-    let _ = wsu.process.run(exec, "git", ["submodule", "absorbgitdirs", repo_name.clone()])?
-    let _ = wsu.process.run(exec, "git", ["submodule", "sync"])?
-    wire_handlers_add(exec.cwd, repo_name)?
+    // Git blocks local submodule URLs by default, but the user typed this one.
+    git(workspace, ["-c", "protocol.file.allow=always", "submodule", "add", "--", url.clone(), repo_name.clone()])?
+    wire(workspace.cwd, repo_name)?
     info_line("Success.")?
 }
 
-/// Creates a new repository from a template directory and wires it into the workspace if inside one.
-pub fn handle_create(
+priv fn create(
     exec: wsu.process.ExecEnv,
     repo_name: str,
     template: str,
     user: str,
     yes: bool,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
-    let is_workspace = (wsu.git.working_tree_root(exec) is .Some(_))
-    let confirmation = if is_workspace {
-        "This will create a new repository '$repo_name' from template '$template' for user '$user' as a submodule."
-    } else {
-        "This will create a new standalone repository '$repo_name' from template '$template' for user '$user'."
+    let workspace_root = wsu.git.working_tree_root(exec)
+    let is_workspace = workspace_root is .Some(_)
+    let parent = exec.with_cwd(resolve_dir(workspace_root ?? exec.path("."))?)
+    require_absent(parent, repo_name)?
+    let template_dir = resolve_dir(exec.path(template))?
+    let repo = parent.with_cwd(parent.path(repo_name))
+    if repo.cwd.starts_with("$template_dir/") {
+        fail wsu.error.msg("Template '$template' contains the new repository. Use a template outside this directory.")
     }
-    if !yes && !confirm_action(confirmation)? {
+    let kind = if is_workspace { "submodule" } else { "standalone repository" }
+    if !yes && !confirm("This will create '$user/$repo_name' from template '$template' as a $kind.")? {
         return
     }
     info_line("Creating repository '$repo_name' from template '$template' for user '$user'...")?
-    let dst_dir = exec.path(repo_name)
-    if wsu.workspace.path_exists(dst_dir) {
-        fail wsu.error.msg("Directory '$repo_name' already exists.")
-    }
-    let template_raw = exec.path(template)
-    let template_abs = try {
-        std.sys.Fs.resolve(template_raw)?
-    } catch {
-        e => fail wsu.error.from_io("Template '$template' could not be resolved", e)
-    }
-    if !is_dir(template_abs) {
-        fail wsu.error.msg("Template '$template' is not a directory.")
-    }
+    wsu.workspace.create_dir(repo.cwd)?
     try {
-        std.sys.Fs.create_dir(dst_dir)?
+        copy_template(template_dir, repo.cwd)?
     } catch {
-        e => fail wsu.error.from_io("failed to create directory '$dst_dir'", e)
+        e => fail wsu.error.from_io("failed to copy template '$template'", e)
     }
-    copy_dir_contents(template_abs, dst_dir)?
-    let has_bazel = wsu.bazel.is_repo(exec.cwd, repo_name)
-    let has_buck2 = wsu.buck2.is_repo(exec.cwd, repo_name)
-    if has_bazel {
-        wsu.bazel.set_package_name(exec.cwd, repo_name)?
+    if wsu.bazel.is_repo(parent.cwd, repo_name) {
+        wsu.bazel.set_package_name(parent.cwd, repo_name)?
     }
-    if has_buck2 {
-        wsu.buck2.set_package_name(exec.cwd, repo_name)?
-    }
-    info_line("Initializing local git repository...")?
-    let repo_exec = exec.with_cwd(exec.path(repo_name))
-    let _ = wsu.process.run(repo_exec, "git", ["init", "-b", "main"])?
-    let _ = wsu.process.run(repo_exec, "git", ["add", "."])?
-    let _ = wsu.process.run(repo_exec, "git", ["commit", "-m", "Initial commit"])?
+    wsu.buck2.set_package_name(parent.cwd, repo_name)?
+    git(repo, ["init", "-b", "main"])?
+    git(repo, ["add", "."])?
+    git(repo, ["commit", "-m", "Initial commit"])?
     info_line("Creating remote repository...")?
-    wsu.github.create_repo(repo_exec, user, repo_name)?
+    wsu.github.create_repo(repo, user, repo_name)?
     if is_workspace {
         info_line("Adding as submodule...")?
-        let _ = wsu.process.run(exec, "git", ["submodule", "add", "./$repo_name", repo_name.clone()])?
-        let _ = wsu.process.run(exec, "git", ["submodule", "absorbgitdirs", repo_name.clone()])?
-        info_line("Updating submodule remote URL...")?
-        let remote_url = "https://github.com/$user/$repo_name"
-        let _ = wsu.process.run(exec, "git", ["config", "-f", ".gitmodules", "submodule.$repo_name.url", move remote_url])?
-        let _ = wsu.process.run(exec, "git", ["submodule", "sync"])?
-        if has_bazel {
-            add_bazel_with_log(exec.cwd, repo_name)?
-        }
-        if has_buck2 {
-            add_buck2_with_log(exec.cwd, repo_name)?
-        }
+        git(parent, ["submodule", "add", "--", remote_url(user, repo_name), repo_name.clone()])?
+        git(parent, ["submodule", "absorbgitdirs", "--", repo_name.clone()])?
+        git(parent, ["submodule", "sync", "--", repo_name.clone()])?
+        wire(parent.cwd, repo_name)?
     }
     info_line("Success.")?
 }
 
-/// Removes a submodule from the workspace (if added) and deletes the remote repository.
-pub fn handle_delete(
+priv fn delete(
     exec: wsu.process.ExecEnv,
     repo_name: str,
     user: str,
     yes: bool,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
-    let sub_opt: Option<str> = if (wsu.git.working_tree_root(exec) is .Some(_)) {
-        wsu.git.submodule_name(exec, repo_name)
-    } else {
-        .None
-    }
-    let message = match sub_opt {
-        .Some(_) => "This will delete the repository '$repo_name' and its remote for user '$user'"
-        .None => "This will delete the remote repository '$user/$repo_name'"
-    }
-    if !yes && !confirm_action(message)? {
+    let workspace = exec.with_cwd(wsu.git.working_tree_root(exec) ?? exec.cwd.clone())
+    let submodule = wsu.git.submodule_name(workspace, repo_name)
+    let scope = if submodule is .Some(_) { "and its checkout in this workspace" } else { "on GitHub only" }
+    if !yes && !confirm("This will delete the repository '$user/$repo_name' $scope.")? {
         return
     }
-    if sub_opt is .Some(sub_name) {
-        remove_submodule_from_workspace(exec, repo_name, sub_name)?
-    }
-    info_line("Deleting remote repository '$repo_name' for user '$user'...")?
+    // The remote goes first: it is the step most likely to be refused, and then nothing has changed.
+    info_line("Deleting remote repository '$user/$repo_name'...")?
     wsu.github.delete_repo(exec, user, repo_name)?
+    if submodule is .Some(submodule_name) {
+        let _ = unwire(workspace.cwd, repo_name)?
+        remove_submodule(workspace, repo_name, submodule_name)?
+    }
     info_line("Success.")?
 }
 
-/// Renames a repository locally (if added as a submodule) and remotely via `gh`.
-pub fn handle_rename(
+priv fn rename(
     exec: wsu.process.ExecEnv,
     old_name: str,
     new_name: str,
     user: str,
     yes: bool,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
-    let sub_opt: Option<str> = if (wsu.git.working_tree_root(exec) is .Some(_)) {
-        wsu.git.submodule_name(exec, old_name)
-    } else {
-        .None
+    let workspace = exec.with_cwd(wsu.git.working_tree_root(exec) ?? exec.cwd.clone())
+    let submodule = wsu.git.submodule_name(workspace, old_name)
+    if submodule is .Some(_) {
+        require_absent(workspace, new_name)?
     }
-    let message = "This will rename the repository from '$old_name' to '$new_name' for user '$user'"
-    if !yes && !confirm_action(message)? {
+    if !yes && !confirm("This will rename the repository '$user/$old_name' to '$user/$new_name'.")? {
         return
     }
-    if sub_opt is .Some(old_sub) {
-        wire_handlers_remove(exec.cwd, old_name)?
+    // The remote goes first: it is the step most likely to be refused, and then nothing has changed.
+    info_line("Renaming remote repository...")?
+    wsu.github.rename_repo(exec, user, old_name, new_name)?
+    if submodule is .Some(submodule_name) {
         info_line("Moving submodule from '$old_name' to '$new_name'...")?
-        let _ = wsu.process.run(exec, "git", ["add", ".gitmodules"])?
-        let _ = wsu.process.run(exec, "git", ["mv", old_name.clone(), new_name.clone()])?
-        info_line("Renaming internal submodule config...")?
-        let _ = wsu.process.run(exec, "git", ["config", "-f", ".gitmodules", "--rename-section", "submodule.$old_sub", "submodule.$new_name"])?
-        let old_modules = exec.path(".git/modules/$old_sub")
-        let new_modules = exec.path(".git/modules/$new_name")
-        if wsu.workspace.path_exists(old_modules) {
-            let moved: bool = try {
-                std.sys.Fs.rename(old_modules, new_modules)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-            if !moved {
-                info_line("Note: skipped moving '$old_modules' to '$new_modules'.")?
-            }
+        let _ = unwire(workspace.cwd, old_name)?
+        rename_submodule(workspace, submodule_name, old_name, new_name)?
+        git(workspace, ["submodule", "set-url", "--", new_name.clone(), remote_url(user, new_name)])?
+        if wsu.bazel.is_repo(workspace.cwd, new_name) {
+            wsu.bazel.rename_package(workspace.cwd, old_name, new_name)?
         }
-        let sub_git_file = std.path.join(exec.path(new_name), ".git")
-        if is_regular_file(sub_git_file) {
-            try {
-                std.sys.write_text(sub_git_file, "gitdir: ../.git/modules/$new_name\n")?
-            } catch {
-                e => fail wsu.error.from_io("failed to update submodule .git file", e)
-            }
-        }
-        info_line("Renaming remote repository...")?
-        wsu.github.rename_repo(exec, user, old_name, new_name)?
-        info_line("Updating submodule remote URL...")?
-        let new_url = "https://github.com/$user/$new_name"
-        let _ = wsu.process.run(exec, "git", ["submodule", "set-url", new_name.clone(), new_url.clone()])?
-        let _ = wsu.process.run(exec, "git", ["-C", new_name.clone(), "remote", "set-url", "origin", move new_url])?
-        if wsu.bazel.is_repo(exec.cwd, new_name) {
-            wsu.bazel.rename_package(exec.cwd, old_name, new_name)?
-            add_bazel_with_log(exec.cwd, new_name)?
-        }
-        if wsu.buck2.is_repo(exec.cwd, new_name) {
-            wsu.buck2.rename_package(exec.cwd, old_name, new_name)?
-            add_buck2_with_log(exec.cwd, new_name)?
-        }
-    } else {
-        info_line("Renaming remote repository...")?
-        wsu.github.rename_repo(exec, user, old_name, new_name)?
+        wsu.buck2.rename_package(workspace.cwd, old_name, new_name)?
+        wire(workspace.cwd, new_name)?
     }
     info_line("Success.")?
 }
 
-/// Removes a submodule and its Bazel/Buck2 workspace overrides without touching the remote.
-pub fn handle_remove(
+priv fn remove(
     exec: wsu.process.ExecEnv,
     repo_name: str,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
-    if wsu.git.working_tree_root(exec) is .None {
-        fail wsu.error.msg("This command must be run inside a git repository (workspace).")
+    let workspace = workspace_of(exec)?
+    let submodule = wsu.git.submodule_name(workspace, repo_name)
+    let was_wired = unwire(workspace.cwd, repo_name)?
+    if submodule is .Some(submodule_name) {
+        remove_submodule(workspace, repo_name, submodule_name)?
+    } else if !was_wired {
+        fail wsu.error.msg("'$repo_name' is not a submodule or a Bazel/Buck2 override in this workspace.")
     }
-    let .Some(sub_name) = wsu.git.submodule_name(exec, repo_name) else {
-        fail wsu.error.msg("Submodule not found for path: $repo_name")
-    }
-    remove_submodule_from_workspace(exec, repo_name, sub_name)?
     info_line("Success.")?
 }
 
-/// Prints unified status across the workspace root and every checked-out repository.
-pub fn handle_status(
+/// Returns `exec` moved to the root of the workspace, so commands also work from its subdirectories.
+priv fn workspace_of(
     exec: wsu.process.ExecEnv,
-    remote: str,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
+) -> wsu.process.ExecEnv needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
     let .Some(root) = wsu.git.working_tree_root(exec) else {
         fail wsu.error.msg("This command must be run inside a git repository (workspace).")
     }
-    write_stdout(wsu.git.status_text(exec.with_cwd(root), remote)?)?
+    exec.with_cwd(root)
 }
 
-/// Initializes a new local Git workspace.
-pub fn handle_init(
-    exec: wsu.process.ExecEnv,
+priv fn require_absent(
+    parent: wsu.process.ExecEnv,
     name: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
-    if (wsu.git.working_tree_root(exec) is .Some(_)) {
-        fail wsu.error.msg("This command must be run outside of a git repository.")
-    }
-    let ws_dir = exec.path(name)
-    if wsu.workspace.path_exists(ws_dir) {
+) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    if wsu.workspace.path_exists(parent.path(name)) {
         fail wsu.error.msg("Directory '$name' already exists.")
     }
-    info_line("Initializing workspace '$name'...")?
-    try {
-        std.sys.Fs.create_dir(ws_dir)?
-    } catch {
-        e => fail wsu.error.from_io("failed to create directory '$ws_dir'", e)
-    }
-    let ws_exec = exec.with_cwd(ws_dir)
-    let _ = wsu.process.run(ws_exec, "git", ["init", "-b", "main"])?
-    let readme = std.path.join(ws_dir, "README.md")
-    try {
-        std.sys.write_text(readme, "# $name\n")?
-    } catch {
-        e => fail wsu.error.from_io("failed to write README.md", e)
-    }
-    let _ = wsu.process.run(ws_exec, "git", ["add", "README.md"])?
-    let _ = wsu.process.run(ws_exec, "git", ["commit", "-m", "Initial workspace commit"])?
-    info_line("Success.")?
 }
 
-priv fn remove_submodule_from_workspace(
-    exec: wsu.process.ExecEnv,
-    repo_name: str,
-    submodule_name: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
-    wire_handlers_remove(exec.cwd, repo_name)?
-    info_line("Removing submodule '$repo_name'...")?
-    let _ = wsu.process.run(exec, "git", ["submodule", "deinit", "-f", repo_name.clone()])?
-    let _ = wsu.process.run(exec, "git", ["add", ".gitmodules"])?
-    let _ = wsu.process.run(exec, "git", ["rm", "-f", repo_name.clone()])?
-    let git_modules_path = exec.path(".git/modules/$submodule_name")
-    if wsu.workspace.path_exists(git_modules_path) {
-        try {
-            std.sys.Fs.remove_tree(git_modules_path)?
-        } catch {
-            e => fail wsu.error.from_io("failed to remove '$git_modules_path'", e)
+priv fn resolve_dir(path: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    try {
+        let resolved = std.sys.Fs.resolve(path)?
+        if std.sys.Fs.stat(resolved)?.kind is .Dir {
+            return resolved
+        }
+    } catch {
+        e => fail wsu.error.from_io("failed to find directory '$path'", e)
+    }
+    fail wsu.error.msg("'$path' is not a directory.")
+}
+
+priv fn remote_url(user: str, repo_name: str) -> str {
+    "https://github.com/$user/$repo_name"
+}
+
+/// Copies a template without its Git metadata, which would tie the new repository to the template's history.
+priv fn copy_template(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(from)? {
+        if entry.name == ".git" {
+            continue
+        }
+        let source = std.path.join(from, entry.name)
+        let target = std.path.join(to, entry.name)
+        match entry.kind {
+            .Dir => {
+                std.sys.Fs.create_dir(target)?
+                copy_template(source, target)?
+            }
+            .File => {
+                let _ = std.sys.Fs.copy_file(source, target)?
+            }
+            .Symlink => std.sys.Fs.symlink(std.sys.Fs.read_link(source)?, target)?
+            .Other => ()
         }
     }
 }
 
-priv fn wire_handlers_add(
-    root: str,
-    repo_name: str,
-) needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
-    if wsu.bazel.is_repo(root, repo_name) {
-        add_bazel_with_log(root, repo_name)?
+priv fn rename_submodule(
+    workspace: wsu.process.ExecEnv,
+    submodule_name: str,
+    old_path: str,
+    new_path: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    // `git mv` refuses to run while .gitmodules has unstaged changes.
+    git(workspace, ["add", ".gitmodules"])?
+    git(workspace, ["mv", "--", old_path.clone(), new_path.clone()])?
+    let old_section = "submodule.$submodule_name"
+    let new_section = "submodule.$new_path"
+    git(workspace, ["config", "-f", ".gitmodules", "--rename-section", old_section.clone(), new_section.clone()])?
+    // The local configuration has no such section until the submodule is initialized.
+    let _ = wsu.process.try_run(workspace, "git", ["config", "--rename-section", move old_section, move new_section])
+    let old_git_dir = workspace.path(".git/modules/$submodule_name")
+    if !wsu.workspace.path_exists(old_git_dir) {
+        return
     }
-    if wsu.buck2.is_repo(root, repo_name) {
-        add_buck2_with_log(root, repo_name)?
+    try {
+        std.sys.Fs.rename(old_git_dir, workspace.path(".git/modules/$new_path"))?
+    } catch {
+        e => fail wsu.error.from_io("failed to move the submodule's git directory", e)
+    }
+    wsu.workspace.write_text(workspace.path("$new_path/.git"), "gitdir: ../.git/modules/$new_path\n")?
+}
+
+priv fn remove_submodule(
+    workspace: wsu.process.ExecEnv,
+    path: str,
+    submodule_name: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
+    info_line("Removing submodule '$path'...")?
+    git(workspace, ["submodule", "deinit", "-f", "--", path.clone()])?
+    // `git rm` refuses to run while .gitmodules has unstaged changes.
+    git(workspace, ["add", ".gitmodules"])?
+    git(workspace, ["rm", "-f", "--", path.clone()])?
+    let git_dir = workspace.path(".git/modules/$submodule_name")
+    if wsu.workspace.path_exists(git_dir) {
+        try {
+            std.sys.Fs.remove_tree(git_dir)?
+        } catch {
+            e => fail wsu.error.from_io("failed to remove '$git_dir'", e)
+        }
     }
 }
 
-priv fn wire_handlers_remove(
-    root: str,
-    repo_name: str,
-) needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
-    if wsu.bazel.remove_from_workspace(root, repo_name)? {
+/// Points the workspace's Bazel and Buck2 files at the checkout of `repo_name`.
+priv fn wire(root: str, repo_name: str) needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
+    if wsu.bazel.is_repo(root, repo_name) {
+        let module_name = wsu.bazel.add_to_workspace(root, repo_name)?
+        info_line("Added Bazel module '$module_name' ($repo_name) to workspace MODULE.bazel.")?
+    }
+    if wsu.buck2.is_repo(root, repo_name) {
+        let cell_name = wsu.buck2.add_to_workspace(root, repo_name)?
+        info_line("Added Buck2 cell '$cell_name' ($repo_name) to workspace .buckconfig.")?
+    }
+}
+
+/// Undoes `wire`. Returns false when nothing pointed at `repo_name`.
+priv fn unwire(root: str, repo_name: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
+    let was_wired = wsu.bazel.remove_from_workspace(root, repo_name)?
+    if was_wired {
         info_line("Removed Bazel override for '$repo_name' from workspace MODULE.bazel.")?
     }
     if wsu.buck2.remove_from_workspace(root, repo_name)? is .Some(leftovers) {
+        was_wired = true
         info_line("Removed Buck2 cell override for '$repo_name' from workspace .buckconfig.")?
         if !leftovers.is_empty() {
             info_line("Note: .buckconfig still refers to '$repo_name' in: ${std.text.join(leftovers, ", ")}. Update these by hand.")?
         }
     }
+    was_wired
 }
 
-priv fn add_bazel_with_log(
-    root: str,
-    repo_name: str,
-) needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
-    let module_name = wsu.bazel.add_to_workspace(root, repo_name)?
-    info_line("Added Bazel module '$module_name' ($repo_name) to workspace MODULE.bazel.")?
+priv fn git(
+    exec: wsu.process.ExecEnv,
+    args: Vec<str>,
+) needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+    let _ = wsu.process.run(exec, "git", args)?
 }
 
-priv fn add_buck2_with_log(
-    root: str,
-    repo_name: str,
-) needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
-    let cell_name = wsu.buck2.add_to_workspace(root, repo_name)?
-    info_line("Added Buck2 cell '$cell_name' ($repo_name) to workspace .buckconfig.")?
-}
-
-priv fn copy_dir_contents(
-    src_dir: str,
-    dst_dir: str,
-) needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let entries = try {
-        std.sys.Fs.list(src_dir)?
+/// Asks the user to confirm. Pressing Enter means yes; closed input means no.
+priv fn confirm(message: str) -> bool needs { std.sys.Stdio } fails { wsu.error.WsuError } {
+    write_stdout("$message Continue? (Y/n): ")?
+    let reader = std.io.StdinLineReader.new(std.io.Options {})
+    let line = try {
+        reader.next_line()?
     } catch {
-        e => fail wsu.error.from_io("failed to list directory '$src_dir'", e)
+        std.sys.IoError { kind, .. } => fail wsu.error.msg("failed to read confirmation: ${kind.message()}")
+        std.Malformed { .. } | std.io.TooLong { .. } => fail wsu.error.msg("failed to read confirmation: invalid input")
     }
-    for entry in entries {
-        let src_path = std.path.join(src_dir, entry.name)
-        let dst_path = std.path.join(dst_dir, entry.name)
-        match entry.kind {
-            .Dir => {
-                try {
-                    std.sys.Fs.make_dir_all(dst_path)?
-                } catch {
-                    e => fail wsu.error.from_io("failed to create directory '$dst_path'", e)
-                }
-                copy_dir_contents(src_path, dst_path)?
-            }
-            .File => {
-                try {
-                    let _ = std.sys.Fs.copy_file(src_path, dst_path)?
-                } catch {
-                    e => fail wsu.error.from_io("failed to copy '$src_path' to '$dst_path'", e)
-                }
-            }
-            .Symlink => {
-                let target = try {
-                    std.sys.Fs.read_link(src_path)?
-                } catch {
-                    e => fail wsu.error.from_io("failed to read symlink '$src_path'", e)
-                }
-                try {
-                    std.sys.Fs.symlink(target, dst_path)?
-                } catch {
-                    e => fail wsu.error.from_io("failed to create symlink '$dst_path'", e)
-                }
-            }
-            .Other => ()
-        }
+    let answer = (line ?? "n").trim()
+    answer.is_empty() || std.text.eq_ignore_ascii_case(answer, "y") || std.text.eq_ignore_ascii_case(answer, "yes")
+}
+
+priv fn info_line(message: str) needs { std.sys.Stdio } fails { wsu.error.WsuError } {
+    write_stdout("$message\n")?
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { wsu.error.WsuError } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        e => fail wsu.error.from_io("failed to write to stdout", e)
     }
 }
