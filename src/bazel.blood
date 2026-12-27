@@ -212,7 +212,11 @@ priv fn join_manifest(manifest: Manifest) -> str {
         sections.push(manifest.before.trim_end())
     }
     if !managed.is_empty() {
-        sections.push("$MANAGED_START\n$managed\n$MANAGED_END")
+        sections.push("""
+        $MANAGED_START
+        $managed
+        $MANAGED_END
+        """)
     }
     if !manifest.after.trim().is_empty() {
         sections.push(manifest.after.trim())

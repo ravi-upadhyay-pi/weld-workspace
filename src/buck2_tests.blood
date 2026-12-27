@@ -1,7 +1,20 @@
 namespace wsu.buck2_tests
 
 test "add and remove preserves remote cell and external_cells fallback" {
-    let initial = "[repositories]\nroot = .\nprelude = prelude\nmy_lib = external/my_lib\n\n[external_cells]\nmy_lib = git\n\n[external_cell_my_lib]\ngit_origin = https://github.com/org/my-lib.git\ncommit_hash = deadbeef\n"
+    let initial = """
+    [repositories]
+    root = .
+    prelude = prelude
+    my_lib = external/my_lib
+
+    [external_cells]
+    my_lib = git
+
+    [external_cell_my_lib]
+    git_origin = https://github.com/org/my-lib.git
+    commit_hash = deadbeef
+
+    """
 
     let added = wsu.buck2.add_override_to_content(initial, "my_lib", "my-lib")
     assert added.contains("my_lib = my-lib\n")
@@ -31,7 +44,12 @@ test "add and remove without prior entry restores clean repositories section" {
 }
 
 test "add_override is idempotent" {
-    let initial = "[repositories]\nroot = .\nmy_lib = vendor/my_lib\n"
+    let initial = """
+    [repositories]
+    root = .
+    my_lib = vendor/my_lib
+
+    """
 
     let once = wsu.buck2.add_override_to_content(initial, "my_lib", "my-lib")
     let twice = wsu.buck2.add_override_to_content(once, "my_lib", "my-lib")
@@ -40,16 +58,42 @@ test "add_override is idempotent" {
 }
 
 test "parse_self_cell and rename updates non-root entry and cell_aliases" {
-    let content = "[repositories]\nroot = .\ntemplate = .\nprelude = prelude\n"
+    let content = """
+    [repositories]
+    root = .
+    template = .
+    prelude = prelude
+
+    """
 
     assert wsu.buck2.parse_self_cell_name(content) == .Some("template")
     let renamed = wsu.buck2.rename_self_cell_in_content(content, "my-pkg")
-    assert renamed == "[repositories]\nroot = .\nmy_pkg = .\nprelude = prelude\n"
+    assert renamed == """
+    [repositories]
+    root = .
+    my_pkg = .
+    prelude = prelude
 
-    let aliased = "[cells]\nroot = .\n\n[cell_aliases]\nrules_rolldown = root\n"
+    """
+
+    let aliased = """
+    [cells]
+    root = .
+
+    [cell_aliases]
+    rules_rolldown = root
+
+    """
     assert wsu.buck2.parse_self_cell_name(aliased) == .Some("rules_rolldown")
     let renamed_alias = wsu.buck2.rename_self_cell_in_content(aliased, "new-rules")
-    assert renamed_alias == "[cells]\nroot = .\n\n[cell_aliases]\nnew_rules = root\n"
+    assert renamed_alias == """
+    [cells]
+    root = .
+
+    [cell_aliases]
+    new_rules = root
+
+    """
 }
 
 test "sanitize_cell_name normalizes hyphenated repo names to valid Buck2 identifiers" {
@@ -76,7 +120,14 @@ test "filesystem add resolves cell name from cell_aliases MODULE.bazel or saniti
         // Repo with .buckconfig [cell_aliases] (like rules-rolldown).
         let rr = std.path.join(root, "rules-rolldown")
         std.sys.Fs.make_dir_all(rr)?
-        std.sys.write_text(std.path.join(rr, ".buckconfig"), "[cells]\nroot = .\n\n[cell_aliases]\nrules_rolldown = root\n")?
+        std.sys.write_text(std.path.join(rr, ".buckconfig"), """
+        [cells]
+        root = .
+
+        [cell_aliases]
+        rules_rolldown = root
+
+        """)?
 
         // Repo with BUCK only and hyphenated name (like aadhyaa-learning).
         let al = std.path.join(root, "aadhyaa-learning")
@@ -118,9 +169,27 @@ test "existing cells section is reused instead of adding repositories" {
 }
 
 test "preserves comments and trailing blanks between sections" {
-    let initial = "; workspace config\n[repositories]\nroot = .\n\n[build]\nexecution_platforms = //:platforms\n"
+    let initial = """
+    ; workspace config
+    [repositories]
+    root = .
+
+    [build]
+    execution_platforms = //:platforms
+
+    """
     let added = wsu.buck2.add_override_to_content(initial, "mod_a", "mod-a")
-    assert added == "; workspace config\n[repositories]\nroot = .\n# wsu:local:mod_a\nmod_a = mod-a\n\n[build]\nexecution_platforms = //:platforms\n"
+    assert added == """
+    ; workspace config
+    [repositories]
+    root = .
+    # wsu:local:mod_a
+    mod_a = mod-a
+
+    [build]
+    execution_platforms = //:platforms
+
+    """
 
     let removed = wsu.buck2.remove_override_from_content(added, "mod-a")
     assert removed == initial
@@ -135,7 +204,12 @@ test "filesystem add creates buckroot and rename preserves custom cell name" {
         std.sys.Fs.make_dir_all(pkg_dir)?
         std.sys.write_text(
             std.path.join(pkg_dir, ".buckconfig"),
-            "[repositories]\nroot = .\nacme_core = .\n",
+            """
+            [repositories]
+            root = .
+            acme_core = .
+
+            """,
         )?
         assert wsu.buck2.is_repo(root, "core-repo")
         let outcome = wsu.buck2.add_to_workspace(root, "core-repo")?
@@ -185,15 +259,31 @@ test "remove reports settings that still refer to a hand-written Buck2-only cell
 }
 
 test "remove keeps a cell that shares the name but points elsewhere" {
-    let content = "[cells]\nroot = .\nmy_lib = vendor/my_lib\n"
+    let content = """
+    [cells]
+    root = .
+    my_lib = vendor/my_lib
+
+    """
 
     assert wsu.buck2.remove_override_from_content(content, "my-lib") == content
 }
 
 test "add takes over a hand-written entry for the same directory" {
-    let content = "[cells]\nroot = .\nmy_lib = ./my-lib/\n"
+    let content = """
+    [cells]
+    root = .
+    my_lib = ./my-lib/
+
+    """
 
     let added = wsu.buck2.add_override_to_content(content, "my_lib", "my-lib")
 
-    assert added == "[cells]\nroot = .\n# wsu:local:my_lib\nmy_lib = my-lib\n"
+    assert added == """
+    [cells]
+    root = .
+    # wsu:local:my_lib
+    my_lib = my-lib
+
+    """
 }
