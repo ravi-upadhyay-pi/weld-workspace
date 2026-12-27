@@ -189,7 +189,13 @@ priv fn write_bazel_template(base: str, module_name: str) -> str needs { std.sys
     std.sys.Fs.make_dir_all(tpl)?
     std.sys.write_text(
         std.path.join(tpl, "MODULE.bazel"),
-        "module(\n    name = \"$module_name\",\n    version = \"0.1.0\",\n)\n",
+        """
+        module(
+            name = "$module_name",
+            version = "0.1.0",
+        )
+
+        """,
     )?
     std.sys.write_text(
         std.path.join(tpl, "BUILD.bazel"),
@@ -203,7 +209,12 @@ priv fn write_buck2_template(base: str, cell_name: Option<str>) -> str needs { s
     let tpl = std.path.join(base, "buck2-template-$tag")
     std.sys.Fs.make_dir_all(tpl)?
     let cfg = match cell_name {
-        .Some(cell) => "[repositories]\nroot = .\n$cell = .\n"
+        .Some(cell) => """
+        [repositories]
+        root = .
+        $cell = .
+
+        """
         .None => "[repositories]\nroot = .\n"
     }
     std.sys.write_text(std.path.join(tpl, ".buckconfig"), cfg)?
@@ -283,7 +294,14 @@ test "pure git init and add wire sibling Bazel and Buck2 repos with zero gh call
             "rules-rolldown",
             [
                 ("MODULE.bazel", "module(name = \"rules_rolldown\", version = \"0.3.0\")\n")
-                (".buckconfig", "[cells]\nroot = .\n\n[cell_aliases]\nrules_rolldown = root\n")
+                (".buckconfig", """
+                [cells]
+                root = .
+
+                [cell_aliases]
+                rules_rolldown = root
+
+                """)
                 ("BUCK", "")
             ],
             fake,
@@ -352,7 +370,12 @@ test "bazel create wires root MODULE.bazel and sets module name" {
         let root_mod = std.sys.Fs.read_text(std.path.join(ws, "MODULE.bazel"))?
         assert root_mod.contains("module(name = \"ws\")")
         assert root_mod.contains("bazel_dep(name = \"shared-lib\", version = \"0.1.0\")")
-        assert root_mod.contains("local_path_override(\n    module_name = \"shared-lib\",\n    path = \"shared-lib\",\n)")
+        assert root_mod.contains("""
+        local_path_override(
+            module_name = "shared-lib",
+            path = "shared-lib",
+        )
+        """)
         assert std.sys.Fs.exists(std.path.join(std.path.join(ws, ".git/modules"), "shared-lib"))?
 
         // Standalone create outside git repo sets package name without root MODULE.bazel.
@@ -380,7 +403,13 @@ test "bazel add uses declared module name and falls back cleanly on remove" {
             base,
             "shared-lib",
             [
-                ("MODULE.bazel", "module(\n    name = \"shared_lib\",\n    version = \"1.2.3\",\n)\n")
+                ("MODULE.bazel", """
+                module(
+                    name = "shared_lib",
+                    version = "1.2.3",
+                )
+
+                """)
                 ("BUILD.bazel", "filegroup(name = \"all\", srcs = [])\n")
             ],
             fake,
@@ -388,7 +417,17 @@ test "bazel add uses declared module name and falls back cleanly on remove" {
 
         let _ = run_wsu_ok(base, fake, ["init", "ws"])?
         let ws = std.path.join(base, "ws")
-        let initial_root = "module(name = \"ws\", version = \"0.1.0\")\n\nbazel_dep(name = \"shared_lib\", version = \"1.2.3\")\ngit_override(\n    module_name = \"shared_lib\",\n    remote = \"https://github.com/testuser/shared-lib.git\",\n    commit = \"abc1234\",\n)\n"
+        let initial_root = """
+        module(name = "ws", version = "0.1.0")
+
+        bazel_dep(name = "shared_lib", version = "1.2.3")
+        git_override(
+            module_name = "shared_lib",
+            remote = "https://github.com/testuser/shared-lib.git",
+            commit = "abc1234",
+        )
+
+        """
         std.sys.write_text(std.path.join(ws, "MODULE.bazel"), initial_root)?
 
         let _ = run_wsu_ok(ws, fake, ["add", remote_url])?
@@ -474,7 +513,12 @@ test "buck2 create add remove fallback rename and delete" {
             base,
             "shared-lib",
             [
-                (".buckconfig", "[repositories]\nroot = .\nshared_lib = .\n")
+                (".buckconfig", """
+                [repositories]
+                root = .
+                shared_lib = .
+
+                """)
                 (".buckroot", "")
                 ("BUCK", "")
             ],
@@ -483,7 +527,20 @@ test "buck2 create add remove fallback rename and delete" {
 
         let _ = run_wsu_ok(base, fake, ["init", "ws"])?
         let ws = std.path.join(base, "ws")
-        let initial_root = "[repositories]\nroot = .\nprelude = prelude\nshared_lib = external/shared_lib\n\n[external_cells]\nshared_lib = git\n\n[external_cell_shared_lib]\ngit_origin = https://github.com/testuser/shared-lib.git\ncommit_hash = deadbeef\n"
+        let initial_root = """
+        [repositories]
+        root = .
+        prelude = prelude
+        shared_lib = external/shared_lib
+
+        [external_cells]
+        shared_lib = git
+
+        [external_cell_shared_lib]
+        git_origin = https://github.com/testuser/shared-lib.git
+        commit_hash = deadbeef
+
+        """
         std.sys.write_text(std.path.join(ws, ".buckconfig"), initial_root)?
 
         let _ = run_wsu_ok(ws, fake, ["add", remote_url])?
@@ -545,7 +602,12 @@ test "polyglot bazel and buck2 repo wires both and reports overrides and missing
         std.sys.write_text(std.path.join(tpl, "BUILD.bazel"), "")?
         std.sys.write_text(
             std.path.join(tpl, ".buckconfig"),
-            "[repositories]\nroot = .\ntemplate = .\n",
+            """
+            [repositories]
+            root = .
+            template = .
+
+            """,
         )?
         std.sys.write_text(std.path.join(tpl, "BUCK"), "")?
 

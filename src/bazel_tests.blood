@@ -1,7 +1,16 @@
 namespace wsu.bazel_tests
 
 test "parse_module_metadata multiline extracts name and version" {
-    let content = "\n# Header comment\nmodule(\n    name = \"shared_lib\",\n    version = '1.2.3',\n    compatibility_level = 1,\n)\n"
+    let content = """
+
+    # Header comment
+    module(
+        name = "shared_lib",
+        version = '1.2.3',
+        compatibility_level = 1,
+    )
+
+    """
     let .Some(meta) = wsu.bazel.parse_module_metadata(content) else {
         assert false
         return
@@ -11,7 +20,21 @@ test "parse_module_metadata multiline extracts name and version" {
 }
 
 test "parse_top_level_calls ignores comments raw strings and triple quotes" {
-    let content = "# local_path_override(module_name = \"commented\", path = \"c\")\nmodule(name = \"ws\")\n\n_DOC = \"\"\"\nlocal_path_override(module_name = \"in_doc\", path = \"d\")\n\"\"\"\n_RAW = r\"local_path_override(module_name = 'raw', path = 'r')\"\n\nlocal_path_override(\n    module_name = \"real_lib\",\n    path = \"real-lib\",\n)\n"
+    let content = """
+    # local_path_override(module_name = "commented", path = "c")
+    module(name = "ws")
+
+    _DOC = \"\"\"
+    local_path_override(module_name = "in_doc", path = "d")
+    \"\"\"
+    _RAW = r"local_path_override(module_name = 'raw', path = 'r')"
+
+    local_path_override(
+        module_name = "real_lib",
+        path = "real-lib",
+    )
+
+    """
     let calls = wsu.bazel.parse_top_level_calls(content)
     assert calls.len() == 2
     assert calls[0].func == "module"
@@ -22,9 +45,23 @@ test "parse_top_level_calls ignores comments raw strings and triple quotes" {
 }
 
 test "update_module_name preserves other fields comments and quote style" {
-    let content = "# Package\nmodule(\n    name = \"template\",\n    version = \"0.1.0\",\n)\n"
+    let content = """
+    # Package
+    module(
+        name = "template",
+        version = "0.1.0",
+    )
+
+    """
     let updated = wsu.bazel.update_module_name_in_content(content, "my_pkg")
-    assert updated == "# Package\nmodule(\n    name = \"my_pkg\",\n    version = \"0.1.0\",\n)\n"
+    assert updated == """
+    # Package
+    module(
+        name = "my_pkg",
+        version = "0.1.0",
+    )
+
+    """
 
     let single_quoted = "module(name = 'old', version = '0.2.0')\n"
     assert wsu.bazel.update_module_name_in_content(single_quoted, "new_pkg") == "module(name = 'new_pkg', version = '0.2.0')\n"
@@ -51,7 +88,17 @@ test "add and remove preserves existing bazel_dep for remote fallback" {
 }
 
 test "add and remove disables and restores remote git_override" {
-    let initial = "module(name = \"ws\")\n\nbazel_dep(name = \"shared_lib\", version = \"1.0.0\")\ngit_override(\n    module_name = \"shared_lib\",\n    remote = \"https://github.com/org/shared-lib.git\",\n    commit = \"deadbeef\",\n)\n"
+    let initial = """
+    module(name = "ws")
+
+    bazel_dep(name = "shared_lib", version = "1.0.0")
+    git_override(
+        module_name = "shared_lib",
+        remote = "https://github.com/org/shared-lib.git",
+        commit = "deadbeef",
+    )
+
+    """
     let meta = wsu.bazel.ModuleMeta { name: "shared_lib", version: .Some("1.0.0") }
 
     let added = wsu.bazel.add_override_to_content(initial, meta, "shared-lib")
@@ -66,19 +113,46 @@ test "add and remove disables and restores remote git_override" {
 }
 
 test "add and remove disables and restores archive single_version and multiple_version overrides" {
-    let archive = "module(name = \"ws\")\n\nbazel_dep(name = \"arc_lib\", version = \"1.0.0\")\narchive_override(\n    module_name = \"arc_lib\",\n    urls = [\"https://example.com/arc.tar.gz\"],\n)\n"
+    let archive = """
+    module(name = "ws")
+
+    bazel_dep(name = "arc_lib", version = "1.0.0")
+    archive_override(
+        module_name = "arc_lib",
+        urls = ["https://example.com/arc.tar.gz"],
+    )
+
+    """
     let arc_meta = wsu.bazel.ModuleMeta { name: "arc_lib", version: .Some("1.0.0") }
     let arc_added = wsu.bazel.add_override_to_content(archive, arc_meta, "arc-lib")
     assert arc_added.contains("# archive_override(")
     assert wsu.bazel.remove_override_from_content(arc_added, "arc-lib") == archive
 
-    let single = "module(name = \"ws\")\n\nbazel_dep(name = \"sv_lib\", version = \"1.0.0\")\nsingle_version_override(\n    module_name = \"sv_lib\",\n    version = \"1.0.1\",\n)\n"
+    let single = """
+    module(name = "ws")
+
+    bazel_dep(name = "sv_lib", version = "1.0.0")
+    single_version_override(
+        module_name = "sv_lib",
+        version = "1.0.1",
+    )
+
+    """
     let sv_meta = wsu.bazel.ModuleMeta { name: "sv_lib", version: .Some("1.0.0") }
     let sv_added = wsu.bazel.add_override_to_content(single, sv_meta, "sv-lib")
     assert sv_added.contains("# single_version_override(")
     assert wsu.bazel.remove_override_from_content(sv_added, "sv-lib") == single
 
-    let multi = "module(name = \"ws\")\n\nbazel_dep(name = \"mv_lib\", version = \"2.0.0\")\nmultiple_version_override(\n    module_name = \"mv_lib\",\n    versions = [\"1.0.0\", \"2.0.0\"],\n)\n"
+    let multi = """
+    module(name = "ws")
+
+    bazel_dep(name = "mv_lib", version = "2.0.0")
+    multiple_version_override(
+        module_name = "mv_lib",
+        versions = ["1.0.0", "2.0.0"],
+    )
+
+    """
     let mv_meta = wsu.bazel.ModuleMeta { name: "mv_lib", version: .Some("2.0.0") }
     let mv_added = wsu.bazel.add_override_to_content(multi, mv_meta, "mv-lib")
     assert mv_added.contains("# multiple_version_override(")
@@ -153,7 +227,16 @@ test "remove keeps an override of the same module that points elsewhere" {
 }
 
 test "add and remove restores a hand-written local override with blank lines and a trailing comment" {
-    let content = "module(name = \"ws\")\n\nlocal_path_override(\n    module_name = \"shared_lib\",\n\n    path = \"../fork\",\n)  # my fork\n"
+    let content = """
+    module(name = "ws")
+
+    local_path_override(
+        module_name = "shared_lib",
+
+        path = "../fork",
+    )  # my fork
+
+    """
     let meta = wsu.bazel.ModuleMeta { name: "shared_lib", version: .None }
 
     let added = wsu.bazel.add_override_to_content(content, meta, "shared-lib")
@@ -163,7 +246,20 @@ test "add and remove restores a hand-written local override with blank lines and
 }
 
 test "add keeps the managed block where it is" {
-    let content = "module(name = \"ws\")\n\n# wsu:start\nbazel_dep(name = \"core\")\nlocal_path_override(\n    module_name = \"core\",\n    path = \"core\",\n)\n# wsu:end\n\nbazel_dep(name = \"rules_cc\", version = \"0.1.0\")\n"
+    let content = """
+    module(name = "ws")
+
+    # wsu:start
+    bazel_dep(name = "core")
+    local_path_override(
+        module_name = "core",
+        path = "core",
+    )
+    # wsu:end
+
+    bazel_dep(name = "rules_cc", version = "0.1.0")
+
+    """
     let meta = wsu.bazel.ModuleMeta { name: "core", version: .None }
 
     assert wsu.bazel.add_override_to_content(content, meta, "core") == content
