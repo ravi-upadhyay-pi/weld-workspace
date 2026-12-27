@@ -1,0 +1,4 @@
+.blood/
+.buckconfig.local
+buck-out/
+/wsu
