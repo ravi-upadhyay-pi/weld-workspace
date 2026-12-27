@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  buck2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Buck2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd
+          curl -fsSL "https://github.com/facebook/buck2/releases/download/2026-12-15/buck2-x86_64-unknown-linux-gnu.zst" -o /tmp/buck2.zst
+          mkdir -p "$HOME/.local/bin"
+          zstd -d /tmp/buck2.zst -o "$HOME/.local/bin/buck2"
+          chmod +x "$HOME/.local/bin/buck2"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/buck2" --version
+
+      - name: Build and test with Buck2
+        run: |
+          buck2 build //...
+          buck2 test //...

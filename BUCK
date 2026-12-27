@@ -1,4 +1,4 @@
-load("@rules_blood//buck2:defs.bzl", "blood_binary", "blood_library", "blood_test")
+load("@rules_blood//buck2:defs.bzl", "blood_binary", "blood_library", "blood_lint", "blood_test")
 
 CAPS = [
     "Clock",
@@ -34,4 +34,11 @@ blood_test(
     srcs = glob(["src/*_tests.blood"]),
     caps = CAPS,
     deps = [":lib"],
+)
+
+blood_lint(
+    name = "lint",
+    package_name = "wsu.lint",
+    srcs = glob(["src/*.blood"]),
+    caps = CAPS,
 )

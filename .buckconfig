@@ -1,0 +1,31 @@
+# Used when this repository is checked out on its own. In a larger workspace, the workspace's
+# `.buckconfig` decides which copy of `rules_blood` to use.
+[cells]
+workspace_utils = .
+toolchains = toolchains
+rules_blood = rules_blood
+prelude = prelude
+none = none
+
+[external_cells]
+rules_blood = git
+prelude = bundled
+
+[external_cell_rules_blood]
+git_origin = https://github.com/ravi-upadhyay-pi/rules-blood.git
+commit_hash = 350de508440de5854485274b4a4b99aaf3a8ff76
+
+# The Buck2 prelude refers to these names.
+[cell_aliases]
+config = prelude
+ovr_config = prelude
+fbcode = none
+fbsource = none
+fbcode_macros = none
+buck = none
+
+[parser]
+target_platform_detector_spec = target:workspace_utils//...->prelude//platforms:default
+
+[build]
+execution_platforms = prelude//platforms:default
