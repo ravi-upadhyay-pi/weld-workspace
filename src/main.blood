@@ -1,0 +1,36 @@
+namespace wsu
+
+/// Binary entry point for `wsu`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let cmd = try {
+        wsu.cli.parse_args(args)?
+    } catch {
+        wsu.cli.ParseError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            return 2
+        }
+    }
+    match cmd {
+        .Help { topic } => {
+            try {
+                std.sys.Stdio.write_out(wsu.cli.help_text(topic))?
+                0
+            } catch {
+                std.sys.IoError { .. } => 1
+            }
+        }
+        .Version => {
+            try {
+                std.sys.Stdio.write_out("wsu 0.1.0\n")?
+                0
+            } catch {
+                std.sys.IoError { .. } => 1
+            }
+        }
+        _ => {
+            std.sys.Stdio.eprintln("error: command not yet implemented")
+            1
+        }
+    }
+}

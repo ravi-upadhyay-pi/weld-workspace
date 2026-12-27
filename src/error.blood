@@ -1,0 +1,17 @@
+namespace wsu.error
+
+/// Error returned by workspace-utils commands and file/process operations.
+@derive(Eq, Show)
+pub struct WsuError {
+    pub message: str
+}
+
+/// Builds a `WsuError` with the given message.
+pub fn msg(message: str) -> WsuError {
+    WsuError { message: message.clone() }
+}
+
+/// Wraps a `std.sys.IoError` with human-readable context.
+pub fn from_io(context: str, err: std.sys.IoError) -> WsuError {
+    WsuError { message: "$context: $err" }
+}

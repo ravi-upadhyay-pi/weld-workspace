@@ -1,0 +1,282 @@
+namespace wsu.cli
+
+/// Error returned when CLI arguments are invalid or incomplete.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub message: str
+}
+
+/// Parsed CLI command for `wsu`.
+@derive(Eq, Show)
+pub enum Command {
+    Add { repo_name: str, url: str }
+    Remove { repo_name: str, force: bool }
+    Status { remote: str }
+    Init { name: str }
+    Help { topic: Option<str> }
+    Version
+}
+
+/// Returns the version banner for `wsu`.
+pub fn version_text() -> str {
+    "wsu 0.1.0\n"
+}
+
+/// Returns usage text for the root CLI or a named subcommand.
+pub fn help_text(topic: Option<str>) -> str {
+    match topic {
+        .Some(command) => command_help(command) ?? root_help()
+        .None => root_help()
+    }
+}
+
+priv fn root_help() -> str {
+    """
+    wsu
+    Workspace utilities for managing Git repositories in Bazel and Buck2 workspaces
+
+    Usage: wsu [COMMAND]
+
+    Commands:
+      add     Clone an existing repository and update workspace
+      remove  Remove a repository from workspace (submodule and overrides only)
+      status  Show status of all git repos in workspace
+      init    Initialize a new local workspace
+      help    Print this message or the help of the given subcommand(s)
+
+    Options:
+      -h, --help     Print help
+      -V, --version  Print version
+
+    """
+}
+
+priv fn command_help(command: str) -> Option<str> {
+    let text = match command {
+        "add" => """
+        Clone an existing repository as a Git submodule and update workspace
+
+        Usage: wsu add <REPO_NAME> --user <USER> [--https]
+               wsu add <REPO_URL>
+
+        Arguments:
+          <REPO_NAME>  Repository name (cloned via SSH by default) or full Git URL
+
+        Options:
+          -u, --user <USER>  GitHub username (required unless <REPO_NAME> is a URL)
+              --https        Use HTTPS instead of SSH when resolving a GitHub repo name
+          -h, --help         Print help
+
+        """
+        "remove" => """
+        Remove a repository from workspace (submodule and overrides only)
+
+        Refuses if the checkout has uncommitted changes, stashes or unpushed commits.
+
+        Usage: wsu remove <REPO_NAME> [--force]
+
+        Arguments:
+          <REPO_NAME>  Repository name to remove from workspace
+
+        Options:
+          -f, --force  Remove even if that discards work
+          -h, --help   Print help
+
+        """
+        "status" => """
+        Show status of all git repos in workspace
+
+        Usage: wsu status [--remote <REMOTE>]
+
+        Options:
+          -r, --remote <REMOTE>  Git remote name [default: origin]
+          -h, --help             Print help
+
+        Legend: A: ahead, B: behind, D: diverged, S: synced, N: new, *: active branch
+
+        """
+        "init" => """
+        Initialize a new local workspace
+
+        Usage: wsu init <NAME>
+
+        Arguments:
+          <NAME>  Workspace directory name
+
+        Options:
+          -h, --help  Print help
+
+        """
+        "help" => """
+        Print this message or the help of the given subcommand(s)
+
+        Usage: wsu help [COMMAND]
+
+        """
+        _ => return .None
+    }
+    .Some(move text)
+}
+
+/// Parses command-line arguments (excluding argv[0], matching `std.os.args()`).
+pub fn parse_args(args: Vec<str>) -> Command fails { ParseError } {
+    if args.is_empty() {
+        return .Status { remote: "origin" }
+    }
+    let command = args[0].clone()
+    if command == "-h" || command == "--help" {
+        return .Help { topic: .None }
+    }
+    if command == "-V" || command == "--version" {
+        return .Version
+    }
+    if command_help(command) is .None {
+        fail ParseError { message: "unknown command '$command'. Run 'wsu --help' for usage." }
+    }
+    let rest = args.slice(1, args.len())
+    if wants_help(rest) {
+        return .Help { topic: .Some(move command) }
+    }
+    match command {
+        "add" => parse_add(rest)?
+        "remove" => {
+            let parsed = parse_arguments(command, rest, [], ["force"])?
+            parsed.expect_operands(["<REPO_NAME>"])?
+            .Remove { repo_name: parsed.operands[0].clone(), force: parsed.options.contains("force") }
+        }
+        "status" => {
+            let parsed = parse_arguments(command, rest, ["remote"], [])?
+            parsed.expect_operands([])?
+            .Status { remote: parsed.options.lookup("remote") ?? "origin" }
+        }
+        "init" => {
+            let parsed = parse_arguments(command, rest, [], [])?
+            parsed.expect_operands(["<NAME>"])?
+            .Init { name: parsed.operands[0].clone() }
+        }
+        _ => parse_help(rest)?
+    }
+}
+
+priv fn parse_add(args: Vec<str>) -> Command fails { ParseError } {
+    let parsed = parse_arguments("add", args, ["user"], ["https"])?
+    parsed.expect_operands(["<REPO_NAME>"])?
+    let repo = parsed.operands[0].clone()
+    if is_git_url(repo) {
+        let repo_name = repo_name_from_url(repo)
+        if repo_name.is_empty() {
+            fail ParseError { message: "cannot derive repository name from '$repo'" }
+        }
+        return .Add { repo_name: move repo_name, url: move repo }
+    }
+    let .Some(user) = parsed.options.lookup("user") else {
+        fail ParseError { message: "missing required option --user <USER> for 'add' (or pass a full repository URL)" }
+    }
+    let host = if parsed.options.contains("https") { "https://github.com/" } else { "git@github.com:" }
+    .Add { url: "$host$user/$repo.git", repo_name: move repo }
+}
+
+priv fn parse_help(args: Vec<str>) -> Command fails { ParseError } {
+    if args.is_empty() {
+        return .Help { topic: .None }
+    }
+    let parsed = parse_arguments("help", args, [], [])?
+    parsed.expect_operands(["<COMMAND>"])?
+    let topic = parsed.operands[0].clone()
+    if command_help(topic) is .None {
+        fail ParseError { message: "unknown subcommand '$topic' for 'help'" }
+    }
+    .Help { topic: .Some(move topic) }
+}
+
+priv fn is_git_url(repo: str) -> bool {
+    repo.contains(":") || repo.starts_with("/") || repo.starts_with("./") || repo.starts_with("../")
+}
+
+priv fn repo_name_from_url(url: str) -> str {
+    let start = std.text.rskip_bytes(url, url.len(), { b => b != '/' && b != ':' })
+    let base = url[start..url.len()].clone()
+    std.text.strip_suffix(base, ".git") ?? base
+}
+
+/// Arguments of one subcommand. `options` is keyed by long name without dashes; flags map to "".
+priv struct Arguments {
+    command: str
+    operands: Vec<str>
+    options: Map<str, str>
+}
+
+priv fn Arguments.expect_operands(parsed: Arguments, names: Vec<str>) fails { ParseError } {
+    if parsed.operands.len() > names.len() {
+        fail ParseError { message: "unexpected argument '${parsed.operands[names.len()]}' for '${parsed.command}'" }
+    }
+    for i in 0..names.len() {
+        if i >= parsed.operands.len() || parsed.operands[i].is_empty() {
+            fail ParseError { message: "missing required argument ${names[i]} for '${parsed.command}'" }
+        }
+    }
+}
+
+priv fn wants_help(args: Vec<str>) -> bool {
+    for arg in args {
+        if arg == "--" {
+            return false
+        }
+        if arg == "-h" || arg == "--help" {
+            return true
+        }
+    }
+    false
+}
+
+/// Splits `args` into operands and options. Each option also accepts its first letter as short form.
+priv fn parse_arguments(
+    command: str,
+    args: Vec<str>,
+    value_options: Vec<str>,
+    flags: Vec<str>,
+) -> Arguments fails { ParseError } {
+    let parsed = Arguments { command: command.clone(), operands: [], options: Map.new() }
+    let operands_only = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if operands_only || !arg.starts_with("-") {
+            // Shell completion adds a trailing slash to directory names.
+            parsed.operands.push(arg[0..std.text.rskip_bytes(arg, arg.len(), { b => b == '/' })].clone())
+            continue
+        }
+        if arg == "--" {
+            operands_only = true
+            continue
+        }
+        if find_option(flags, arg) is .Some(flag) {
+            parsed.options.insert(flag.clone(), "")
+            continue
+        }
+        let equals = arg.find("=") ?? arg.len()
+        let .Some(option) = find_option(value_options, arg[0..equals]) else {
+            fail ParseError { message: "unknown option '$arg' for '$command'" }
+        }
+        if equals < arg.len() {
+            parsed.options.insert(option.clone(), arg[(equals + 1)..arg.len()].clone())
+            continue
+        }
+        if i == args.len() {
+            fail ParseError { message: "option '$arg' requires a value" }
+        }
+        parsed.options.insert(option.clone(), args[i].clone())
+        i += 1
+    }
+    parsed
+}
+
+priv fn find_option(names: Vec<str>, arg: str) -> Option<str> {
+    for name in names {
+        if arg == "--$name" || arg == "-${name[0..1]}" {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
