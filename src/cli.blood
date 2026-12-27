@@ -15,7 +15,7 @@ pub enum Command {
     Rename { old_name: str, new_name: str, user: str, yes: bool }
     Remove { repo_name: str }
     Status { remote: str }
-    Init { name: str, user: Option<str>, remote: bool }
+    Init { name: str }
     Help { topic: Option<str> }
     Version
 }
@@ -37,14 +37,14 @@ pub fn help_text(topic: Option<str>) -> str {
         "rename" => "Rename a repository (from workspace and remote, or just remote)\n\nUsage: wsu rename <OLD_NAME> <NEW_NAME> --user <USER> [--yes]\n\nArguments:\n  <OLD_NAME>  Current repository name\n  <NEW_NAME>  New repository name\n\nOptions:\n  -u, --user <USER>  GitHub username\n  -y, --yes          Skip confirmation prompt\n  -h, --help         Print help\n"
         "remove" => "Remove a repository from workspace (submodule and overrides only)\n\nUsage: wsu remove <REPO_NAME>\n\nArguments:\n  <REPO_NAME>  Repository name to remove from workspace\n\nOptions:\n  -h, --help  Print help\n"
         "status" => "Show status of all git repos in workspace\n\nUsage: wsu status [--remote <REMOTE>]\n\nOptions:\n  -r, --remote <REMOTE>  Git remote name [default: origin]\n  -h, --help             Print help\n\nLegend: A: ahead, B: behind, D: diverged, S: synced, N: new, *: active branch\n"
-        "init" => "Initialize a new workspace\n\nUsage: wsu init <NAME> [--remote --user <USER>]\n\nArguments:\n  <NAME>  Workspace directory name\n\nOptions:\n      --remote       Also create a private remote repository on GitHub via gh\n  -u, --user <USER>  GitHub username (required with --remote)\n  -h, --help         Print help\n"
+        "init" => "Initialize a new local workspace\n\nUsage: wsu init <NAME>\n\nArguments:\n  <NAME>  Workspace directory name\n\nOptions:\n  -h, --help  Print help\n"
         "help" => "Print this message or the help of the given subcommand(s)\n\nUsage: wsu help [COMMAND]\n"
         _ => root_help()
     }
 }
 
 priv fn root_help() -> str {
-    "wsu\nWorkspace utilities for managing Git repositories in Bazel and Buck2 workspaces\n\nUsage: wsu [COMMAND]\n\nCommands:\n  add     Clone an existing repository and update workspace\n  create  Create a new repository from a template path and update workspace\n  delete  Delete a repository from remote (and from workspace if it's added)\n  rename  Rename a repository (from workspace and remote, or just remote)\n  remove  Remove a repository from workspace (submodule and overrides only)\n  status  Show status of all git repos in workspace\n  init    Initialize a new workspace\n  help    Print this message or the help of the given subcommand(s)\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n"
+    "wsu\nWorkspace utilities for managing Git repositories in Bazel and Buck2 workspaces\n\nUsage: wsu [COMMAND]\n\nCommands:\n  add     Clone an existing repository and update workspace\n  create  Create a new repository from a template path and update workspace\n  delete  Delete a repository from remote (and from workspace if it's added)\n  rename  Rename a repository (from workspace and remote, or just remote)\n  remove  Remove a repository from workspace (submodule and overrides only)\n  status  Show status of all git repos in workspace\n  init    Initialize a new local workspace\n  help    Print this message or the help of the given subcommand(s)\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n"
 }
 
 priv fn is_known_subcommand(name: str) -> bool {
@@ -154,8 +154,6 @@ priv fn parse_status(args: Vec<str>) -> Command fails { ParseError } {
 
 priv fn parse_init(args: Vec<str>) -> Command fails { ParseError } {
     let name: Option<str> = .None
-    let user: Option<str> = .None
-    let remote = false
     let positional_only = false
     let i: u64 = 0
     while i < args.len() {
@@ -168,27 +166,6 @@ priv fn parse_init(args: Vec<str>) -> Command fails { ParseError } {
             }
             if a == "-h" || a == "--help" {
                 return Command.Help { topic: .Some("init") }
-            }
-            if a == "--remote" {
-                remote = true
-                i += 1
-                continue
-            }
-            if a == "-u" || a == "--user" {
-                let (val, next_i) = take_option_value(args, i, a)?
-                user = .Some(move val)
-                i = next_i
-                continue
-            }
-            if strip_eq_opt(a, "--user=") is .Some(val) {
-                user = .Some(move val)
-                i += 1
-                continue
-            }
-            if strip_eq_opt(a, "-u=") is .Some(val) {
-                user = .Some(move val)
-                i += 1
-                continue
             }
             if a.starts_with("-") {
                 fail ParseError { message: "unknown option '$a' for 'init'" }
@@ -204,10 +181,7 @@ priv fn parse_init(args: Vec<str>) -> Command fails { ParseError } {
     let .Some(n) = name else {
         fail ParseError { message: "missing required argument <NAME> for 'init'" }
     }
-    if remote && user is .None {
-        fail ParseError { message: "option '--remote' requires --user <USER> for 'init'" }
-    }
-    Command.Init { name: move n, user: move user, remote }
+    Command.Init { name: move n }
 }
 
 priv fn is_git_url(spec: str) -> bool {

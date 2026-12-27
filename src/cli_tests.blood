@@ -10,9 +10,7 @@ test "parses all subcommands and flag styles" {
     assert wsu.cli.parse_args(["status", "-r", "upstream"])? == wsu.cli.Command.Status { remote: "upstream" }
     assert wsu.cli.parse_args(["status", "--remote=fork"])? == wsu.cli.Command.Status { remote: "fork" }
 
-    assert wsu.cli.parse_args(["init", "ws"])? == wsu.cli.Command.Init { name: "ws", user: .None, remote: false }
-    assert wsu.cli.parse_args(["init", "ws", "--user", "alice"])? == wsu.cli.Command.Init { name: "ws", user: .Some("alice"), remote: false }
-    assert wsu.cli.parse_args(["init", "ws", "--remote", "-u=alice"])? == wsu.cli.Command.Init { name: "ws", user: .Some("alice"), remote: true }
+    assert wsu.cli.parse_args(["init", "ws"])? == wsu.cli.Command.Init { name: "ws" }
 
     assert wsu.cli.parse_args(["add", "my-lib", "-u", "alice"])?
         == wsu.cli.Command.Add { repo_name: "my-lib", url: "git@github.com:alice/my-lib.git" }
@@ -77,4 +75,7 @@ test "invalid arguments produce ParseError" {
 
     let r6 = try wsu.cli.parse_args(["init", "ws", "--remote"])
     assert r6.is_err()
+
+    let r7 = try wsu.cli.parse_args(["init", "ws", "--user", "alice"])
+    assert r7.is_err()
 }
