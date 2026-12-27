@@ -44,6 +44,15 @@ bazel test //...
 bazel build //:wsu
 ```
 
+### With Buck2 (`rules_blood`)
+
+Run from a workspace root whose `.buckconfig` has a `rules_blood` cell and a `toolchains//:blood` target:
+
+```sh
+buck2 test //workspace-utils/...
+buck2 build //workspace-utils:wsu
+```
+
 ## CLI Usage
 
 ```
