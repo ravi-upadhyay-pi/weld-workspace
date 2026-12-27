@@ -67,7 +67,7 @@ pub fn execute(
         .Rename { old_name, new_name, user, yes } => handle_rename(exec, old_name, new_name, user, yes)?
         .Remove { repo_name } => handle_remove(exec, repo_name)?
         .Status { remote } => handle_status(exec, remote)?
-        .Init { name, user, remote } => handle_init(exec, name, user, remote)?
+        .Init { name } => handle_init(exec, name)?
         .Help { topic } => write_stdout(wsu.cli.help_text(topic))?
         .Version => write_stdout(wsu.cli.version_text())?
     }
@@ -310,12 +310,10 @@ pub fn handle_status(
     wsu.git.status(exec, remote)?
 }
 
-/// Initializes a new local Git workspace, optionally creating a GitHub remote with `--remote`.
+/// Initializes a new local Git workspace.
 pub fn handle_init(
     exec: wsu.process.ExecEnv,
     name: str,
-    user: Option<str>,
-    remote: bool,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
     if wsu.git.is_in_git_repo(exec) {
         fail wsu.error.msg("This command must be run outside of a git repository.")
@@ -340,13 +338,6 @@ pub fn handle_init(
     }
     let _ = wsu.process.run_checked(ws_exec, "git", ["add", "README.md"], true)?
     let _ = wsu.process.run_checked(ws_exec, "git", ["commit", "-m", "Initial workspace commit"], true)?
-    if remote {
-        let .Some(u) = user else {
-            fail wsu.error.msg("option '--remote' requires --user <USER>")
-        }
-        info_line("Creating remote repository on GitHub...")?
-        wsu.github.create_repo(ws_exec, u, name)?
-    }
     info_line("Success.")?
 }
 

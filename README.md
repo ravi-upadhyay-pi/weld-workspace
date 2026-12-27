@@ -68,7 +68,7 @@ Commands:
   rename  Rename a repository (from workspace and remote, or just remote)
   remove  Remove a repository from workspace (submodule and overrides only)
   status  Show status of all git repos in workspace
-  init    Initialize a new workspace
+  init    Initialize a new local workspace
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -80,7 +80,7 @@ Running `wsu` with no subcommand defaults to `wsu status`.
 
 ### Command Details
 
-- `wsu init <name> [--remote -u <user>]` — Initialize a new local Git workspace directory (pass `--remote -u <user>` to also create a private remote GitHub repository via `gh`).
+- `wsu init <name>` — Create a local Git workspace directory with a `README.md` and an initial commit.
 - `wsu add <repo_name> -u <user> [--https]` / `wsu add <repo_url>` — Add an existing repository as a Git submodule using plain `git` (SSH `git@github.com:<user>/<repo>.git` by default, HTTPS with `--https`, or any full Git URL) and wire Bazel/Buck2 local overrides with zero `gh` calls.
 - `wsu create <repo_name> <template> -u <user> [-y]` (also supports `--template <path>`) — Create a new repo from a template directory, initialize Git + remote repo, and wire it into the workspace if run inside one.
 - `wsu remove <repo_name>` — Remove a local submodule checkout and restore remote Bazel/Buck2 fallback overrides without touching the remote repo.

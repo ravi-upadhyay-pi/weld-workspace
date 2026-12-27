@@ -244,14 +244,13 @@ priv fn make_bare_repo(
     bare
 }
 
-test "init works locally without gh and optionally creates remote with --remote" {
+test "init creates a local workspace without calling gh" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("wsu-init-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = tmp.path()
         let fake = setup_fake_gh(base)?
 
-        // Local init needs no -u and never invokes gh.
         let _ = run_wsu_ok(base, fake, ["init", "local-ws"])?
         let local_ws = std.path.join(base, "local-ws")
         assert std.sys.Fs.exists(std.path.join(local_ws, "README.md"))?
@@ -263,11 +262,6 @@ test "init works locally without gh and optionally creates remote with --remote"
 
         let err_exists = run_wsu_err(base, fake, ["init", "local-ws"])?
         assert err_exists.contains("already exists")
-
-        // Explicit --remote creates the GitHub remote via gh.
-        let _ = run_wsu_ok(base, fake, ["init", "remote-ws", "--remote", "--user", "testuser"])?
-        assert fake_gh_log(fake)?.contains("repo create testuser/remote-ws --private --source . --push")
-        assert fake_gh_has_repo(fake, "testuser/remote-ws")?
     }
 }
 
@@ -350,7 +344,7 @@ test "bazel create wires root MODULE.bazel and sets module name" {
         let base = tmp.path()
         let fake = setup_fake_gh(base)?
 
-        let _ = run_wsu_ok(base, fake, ["init", "ws", "--user", "testuser"])?
+        let _ = run_wsu_ok(base, fake, ["init", "ws"])?
         let ws = std.path.join(base, "ws")
         let tpl = write_bazel_template(base, "template")?
 
@@ -425,7 +419,7 @@ test "bazel delete rename custom module name and missing dir cleanup" {
         let base = tmp.path()
         let fake = setup_fake_gh(base)?
 
-        let _ = run_wsu_ok(base, fake, ["init", "ws", "--user", "testuser"])?
+        let _ = run_wsu_ok(base, fake, ["init", "ws"])?
         let ws = std.path.join(base, "ws")
         let tpl = write_bazel_template(base, "template")?
         let _ = run_wsu_ok(ws, fake, ["create", "pkg-a", tpl.clone(), "--user", "testuser", "--yes"])?
@@ -543,7 +537,7 @@ test "polyglot bazel and buck2 repo wires both and reports overrides and missing
         let base = tmp.path()
         let fake = setup_fake_gh(base)?
 
-        let _ = run_wsu_ok(base, fake, ["init", "ws", "--user", "testuser"])?
+        let _ = run_wsu_ok(base, fake, ["init", "ws"])?
         let ws = std.path.join(base, "ws")
         let tpl = std.path.join(base, "polyglot-tpl")
         std.sys.Fs.make_dir_all(tpl)?
@@ -650,7 +644,7 @@ test "error cases remote-only operations and confirmation prompt" {
         let base = tmp.path()
         let fake = setup_fake_gh(base)?
 
-        let _ = run_wsu_ok(base, fake, ["init", "ws", "--user", "testuser"])?
+        let _ = run_wsu_ok(base, fake, ["init", "ws"])?
         let ws = std.path.join(base, "ws")
         let tpl = write_bazel_template(base, "template")?
 
