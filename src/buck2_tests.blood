@@ -40,12 +40,73 @@ test "add_override is idempotent" {
     assert once == twice
 }
 
-test "parse_self_cell and rename updates non-root entry" {
+test "parse_self_cell and rename updates non-root entry and cell_aliases" {
     let content = "[repositories]\nroot = .\ntemplate = .\nprelude = prelude\n"
 
     assert wsu.buck2.parse_self_cell_name(content) == .Some("template")
-    let renamed = wsu.buck2.rename_self_cell_in_content(content, "my_pkg")
+    let renamed = wsu.buck2.rename_self_cell_in_content(content, "my-pkg")
     assert renamed == "[repositories]\nroot = .\nmy_pkg = .\nprelude = prelude\n"
+
+    let aliased = "[cells]\nroot = .\n\n[cell_aliases]\nrules_rolldown = root\n"
+    assert wsu.buck2.parse_self_cell_name(aliased) == .Some("rules_rolldown")
+    let renamed_alias = wsu.buck2.rename_self_cell_in_content(aliased, "new-rules")
+    assert renamed_alias == "[cells]\nroot = .\n\n[cell_aliases]\nnew_rules = root\n"
+}
+
+test "sanitize_cell_name normalizes hyphenated repo names to valid Buck2 identifiers" {
+    assert wsu.buck2.sanitize_cell_name("rules-blood") == "rules_blood"
+    assert wsu.buck2.sanitize_cell_name("rules-rolldown") == "rules_rolldown"
+    assert wsu.buck2.sanitize_cell_name("aadhyaa-learning") == "aadhyaa_learning"
+    assert wsu.buck2.sanitize_cell_name("My.Lib-v2") == "my_lib_v2"
+    assert wsu.buck2.sanitize_cell_name("123-bad!") == "bad"
+    assert wsu.buck2.sanitize_cell_name("---") == "cell"
+}
+
+test "filesystem add resolves cell name from cell_aliases MODULE.bazel or sanitized repo name" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-buck2-cells-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // Repo with BUCK + MODULE.bazel (like rules-blood, no .buckconfig).
+        let rb = std.path.join(root, "rules-blood")
+        std.sys.Fs.make_dir_all(rb)?
+        std.sys.write_text(std.path.join(rb, "BUCK"), "")?
+        std.sys.write_text(std.path.join(rb, "MODULE.bazel"), "module(name = \"rules_blood\", version = \"0.1.0\")\n")?
+
+        // Repo with .buckconfig [cell_aliases] (like rules-rolldown).
+        let rr = std.path.join(root, "rules-rolldown")
+        std.sys.Fs.make_dir_all(rr)?
+        std.sys.write_text(std.path.join(rr, ".buckconfig"), "[cells]\nroot = .\n\n[cell_aliases]\nrules_rolldown = root\n")?
+
+        // Repo with BUCK only and hyphenated name (like aadhyaa-learning).
+        let al = std.path.join(root, "aadhyaa-learning")
+        std.sys.Fs.make_dir_all(al)?
+        std.sys.write_text(std.path.join(al, "BUCK"), "")?
+
+        let o1 = wsu.buck2.add_to_workspace(root, "rules-blood")?
+        let o2 = wsu.buck2.add_to_workspace(root, "rules-rolldown")?
+        let o3 = wsu.buck2.add_to_workspace(root, "aadhyaa-learning")?
+
+        assert o1.cell_name == "rules_blood"
+        assert o1.created_root
+        assert o2.cell_name == "rules_rolldown"
+        assert !o2.created_root
+        assert o3.cell_name == "aadhyaa_learning"
+
+        let cfg = std.sys.Fs.read_text(std.path.join(root, ".buckconfig"))?
+        assert cfg.contains("[cells]\nroot = .\n")
+        assert cfg.contains("rules_blood = rules-blood\n")
+        assert cfg.contains("rules_rolldown = rules-rolldown\n")
+        assert cfg.contains("aadhyaa_learning = aadhyaa-learning\n")
+        assert std.sys.Fs.exists(std.path.join(root, ".buckroot"))?
+
+        let _ = wsu.buck2.remove_from_workspace(root, "rules-blood")?
+        let after = std.sys.Fs.read_text(std.path.join(root, ".buckconfig"))?
+        assert !after.contains("rules_blood")
+        assert after.contains("rules_rolldown = rules-rolldown\n")
+        assert after.contains("aadhyaa_learning = aadhyaa-learning\n")
+    }
 }
 
 test "existing cells section is reused instead of adding repositories" {

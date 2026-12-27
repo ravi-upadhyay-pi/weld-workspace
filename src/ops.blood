@@ -61,35 +61,44 @@ pub fn execute(
     cmd: wsu.cli.Command,
 ) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
     match cmd {
-        .Add { repo_name, user } => handle_add(exec, repo_name, user)?
+        .Add { repo_name, url } => handle_add(exec, repo_name, url)?
         .Create { repo_name, template, user, yes } => handle_create(exec, repo_name, template, user, yes)?
         .Delete { repo_name, user, yes } => handle_delete(exec, repo_name, user, yes)?
         .Rename { old_name, new_name, user, yes } => handle_rename(exec, old_name, new_name, user, yes)?
         .Remove { repo_name } => handle_remove(exec, repo_name)?
         .Status { remote } => handle_status(exec, remote)?
-        .Init { name, user } => handle_init(exec, name, user)?
+        .Init { name, user, remote } => handle_init(exec, name, user, remote)?
         .Help { topic } => write_stdout(wsu.cli.help_text(topic))?
         .Version => write_stdout(wsu.cli.version_text())?
     }
 }
 
-/// Clones an existing repository as a Git submodule and wires Bazel/Buck2 overrides.
+priv fn is_local_git_url(url: str) -> bool {
+    url.starts_with("/")
+        || url.starts_with("./")
+        || url.starts_with("../")
+        || url.starts_with("file://")
+}
+
+/// Adds an existing Git repository as a submodule using plain `git` and wires Bazel/Buck2 overrides.
 pub fn handle_add(
     exec: wsu.process.ExecEnv,
     repo_name: str,
-    user: str,
+    url: str,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
     if !wsu.git.is_in_git_repo(exec) {
         fail wsu.error.msg("This command must be run inside a git repository (workspace).")
     }
-    let target_path = exec.path(repo_name)
-    if path_exists(target_path) {
+    if path_exists(exec.path(repo_name)) {
         fail wsu.error.msg("Directory '$repo_name' already exists.")
     }
-    info_line("Adding submodule '$repo_name'...")?
-    wsu.github.clone_repo(exec, user, repo_name)?
-    let url = "https://github.com/$user/$repo_name"
-    let _ = wsu.process.run_checked(exec, "git", ["submodule", "add", move url, repo_name.clone()], true)?
+    info_line("Adding submodule '$repo_name' from '$url'...")?
+    let add_args: Vec<str> = if is_local_git_url(url) {
+        ["-c", "protocol.file.allow=always", "submodule", "add", url.clone(), repo_name.clone()]
+    } else {
+        ["submodule", "add", url.clone(), repo_name.clone()]
+    }
+    let _ = wsu.process.run_checked(exec, "git", add_args, true)?
     let _ = wsu.process.run_checked(exec, "git", ["submodule", "absorbgitdirs", repo_name.clone()], true)?
     let _ = wsu.process.run_checked(exec, "git", ["submodule", "sync"], true)?
     wire_handlers_add(exec.cwd, repo_name)?
@@ -301,11 +310,12 @@ pub fn handle_status(
     wsu.git.status(exec, remote)?
 }
 
-/// Initializes a new Git workspace directory and creates its remote GitHub repository.
+/// Initializes a new local Git workspace, optionally creating a GitHub remote with `--remote`.
 pub fn handle_init(
     exec: wsu.process.ExecEnv,
     name: str,
-    user: str,
+    user: Option<str>,
+    remote: bool,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
     if wsu.git.is_in_git_repo(exec) {
         fail wsu.error.msg("This command must be run outside of a git repository.")
@@ -330,8 +340,13 @@ pub fn handle_init(
     }
     let _ = wsu.process.run_checked(ws_exec, "git", ["add", "README.md"], true)?
     let _ = wsu.process.run_checked(ws_exec, "git", ["commit", "-m", "Initial workspace commit"], true)?
-    info_line("Creating remote repository on GitHub...")?
-    wsu.github.create_repo(ws_exec, user, name)?
+    if remote {
+        let .Some(u) = user else {
+            fail wsu.error.msg("option '--remote' requires --user <USER>")
+        }
+        info_line("Creating remote repository on GitHub...")?
+        wsu.github.create_repo(ws_exec, u, name)?
+    }
     info_line("Success.")?
 }
 

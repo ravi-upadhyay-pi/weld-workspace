@@ -1,15 +1,5 @@
 namespace wsu.github
 
-/// Clones `<user>/<repo_name>` into `<repo_name>` via `gh repo clone`.
-pub fn clone_repo(
-    exec: wsu.process.ExecEnv,
-    user: str,
-    repo_name: str,
-) needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
-    let args: Vec<str> = ["repo", "clone", "$user/$repo_name", repo_name.clone()]
-    let _ = wsu.process.run_checked(exec, "gh", args, true)?
-}
-
 /// Creates a private remote repository from the current directory and pushes it via `gh repo create`.
 pub fn create_repo(
     exec: wsu.process.ExecEnv,

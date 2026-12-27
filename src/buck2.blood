@@ -4,6 +4,7 @@ priv const BUCKCONFIG: str = ".buckconfig"
 priv const BUCKROOT: str = ".buckroot"
 priv const REPOSITORIES_SECTION: str = "repositories"
 priv const CELLS_SECTION: str = "cells"
+priv const CELL_ALIASES_SECTION: str = "cell_aliases"
 priv const EXTERNAL_CELLS_SECTION: str = "external_cells"
 priv const WSU_LOCAL_PREFIX: str = "# wsu:local:"
 priv const WSU_ORIGINAL_PREFIX: str = "# wsu:original:"
@@ -125,10 +126,15 @@ pub fn remove_from_workspace(
         return false
     }
     let target_cells: Set<str> = Set.new()
-    let pkg_cfg = std.path.join(join_root(root, repo_name), BUCKCONFIG)
-    if read_text_opt(pkg_cfg) is .Some(pkg_content) {
+    let pkg_dir = join_root(root, repo_name)
+    if read_text_opt(std.path.join(pkg_dir, BUCKCONFIG)) is .Some(pkg_content) {
         if parse_self_cell_name(pkg_content) is .Some(cell) {
             let _ = target_cells.insert(move cell)
+        }
+    }
+    if read_text_opt(std.path.join(pkg_dir, "MODULE.bazel")) is .Some(mod_content) {
+        if wsu.bazel.parse_module_metadata(mod_content) is .Some(meta) {
+            let _ = target_cells.insert(sanitize_cell_name(meta.name))
         }
     }
     let content = read_text_checked(root_cfg)?
@@ -137,7 +143,7 @@ pub fn remove_from_workspace(
     true
 }
 
-/// Updates the self-referential `<cell> = .` entry inside `<root>/<package_name>/.buckconfig`.
+/// Updates the self-referential cell entry inside `<root>/<package_name>/.buckconfig`.
 pub fn set_package_name(
     root: str,
     package_name: str,
@@ -147,7 +153,7 @@ pub fn set_package_name(
         return
     }
     let content = read_text_checked(cfg_path)?
-    let updated = rename_self_cell_in_content(content, package_name)
+    let updated = rename_self_cell_in_content(content, sanitize_cell_name(package_name))
     write_text_checked(cfg_path, updated)?
 }
 
@@ -163,7 +169,7 @@ pub fn rename_package(
     }
     let content = read_text_checked(cfg_path)?
     if parse_self_cell_name(content) is .Some(cell) {
-        if cell == old_name {
+        if cell == old_name || cell == sanitize_cell_name(old_name) {
             set_package_name(root, new_name)?
         }
     }
@@ -182,41 +188,82 @@ priv fn read_or_init_workspace_buckconfig(root: str) -> str needs { std.sys.Fs }
 }
 
 priv fn default_workspace_buckconfig() -> str {
-    "[$REPOSITORIES_SECTION]\nroot = .\n"
+    "[$CELLS_SECTION]\nroot = .\n"
+}
+
+/// Normalizes a name into a valid Buck2 cell identifier matching `[a-z][a-z0-9_]*`.
+pub fn sanitize_cell_name(raw: str) -> str {
+    let cleaned = std.text.Builder.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = std.text.ascii_lower(raw.byte(i))
+        if b < 128 && (std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_') {
+            cleaned.push_byte(b)
+        } else {
+            cleaned.push_byte('_')
+        }
+    }
+    let s = cleaned.finish()
+    let start: u64 = 0
+    while start < s.len() && !std.text.is_ascii_lower(s.byte(start)) {
+        start += 1
+    }
+    let end = s.len()
+    while end > start
+        && !std.text.is_ascii_lower(s.byte(end - 1))
+        && !std.text.is_ascii_digit(s.byte(end - 1))
+    {
+        end -= 1
+    }
+    if start >= end {
+        return "cell"
+    }
+    s[start..end].clone()
 }
 
 priv fn read_package_cell_name(root: str, repo_name: str) -> str needs { std.sys.Fs } {
-    let cfg_path = std.path.join(join_root(root, repo_name), BUCKCONFIG)
-    if read_text_opt(cfg_path) is .Some(content) {
+    let pkg_dir = join_root(root, repo_name)
+    if read_text_opt(std.path.join(pkg_dir, BUCKCONFIG)) is .Some(content) {
         if parse_self_cell_name(content) is .Some(cell) {
             return cell
         }
     }
-    repo_name.clone()
+    if read_text_opt(std.path.join(pkg_dir, "MODULE.bazel")) is .Some(mod_content) {
+        if wsu.bazel.parse_module_metadata(mod_content) is .Some(meta) {
+            return sanitize_cell_name(meta.name)
+        }
+    }
+    sanitize_cell_name(repo_name)
 }
 
-/// Extracts the non-`root` cell key pointing to `.` inside `[repositories]` or `[cells]`.
+/// Extracts the self-referential cell name (`<cell> = .` in `[cells]`/`[repositories]` or `<cell> = root` in `[cell_aliases]`).
 pub fn parse_self_cell_name(content: str) -> Option<str> {
     let section = ""
+    let alias_match: Option<str> = .None
     for line in content.lines() {
         if parse_section_header(line) is .Some(header) {
             section = move header
             continue
         }
-        if !is_repo_section(section) {
-            continue
-        }
-        if parse_key_value(line) is .Some(pair) {
-            if pair.0 != "root" && wsu.bazel.normalize_rel_path(pair.1) == "." {
-                return .Some(pair.0.clone())
+        if is_repo_section(section) {
+            if parse_key_value(line) is .Some(pair) {
+                if pair.0 != "root" && wsu.bazel.normalize_rel_path(pair.1) == "." {
+                    return .Some(sanitize_cell_name(pair.0))
+                }
+            }
+        } else if section == CELL_ALIASES_SECTION && alias_match is .None {
+            if parse_key_value(line) is .Some(pair) {
+                if pair.0 != "root" && pair.1 == "root" {
+                    alias_match = .Some(sanitize_cell_name(pair.0))
+                }
             }
         }
     }
-    .None
+    alias_match
 }
 
-/// Rewrites the non-`root` `<cell> = .` entry in `[repositories]` or `[cells]` to `<new_cell> = .`.
+/// Rewrites `<cell> = .` in `[cells]`/`[repositories]` and `<cell> = root` in `[cell_aliases]`.
 pub fn rename_self_cell_in_content(content: str, new_cell: str) -> str {
+    let clean_cell = sanitize_cell_name(new_cell)
     let section = ""
     let out: Vec<str> = []
     for line in content.lines() {
@@ -228,7 +275,14 @@ pub fn rename_self_cell_in_content(content: str, new_cell: str) -> str {
         if is_repo_section(section) {
             if parse_key_value(line) is .Some(pair) {
                 if pair.0 != "root" && wsu.bazel.normalize_rel_path(pair.1) == "." {
-                    out.push("$new_cell = .")
+                    out.push("$clean_cell = .")
+                    continue
+                }
+            }
+        } else if section == CELL_ALIASES_SECTION {
+            if parse_key_value(line) is .Some(pair) {
+                if pair.0 != "root" && pair.1 == "root" {
+                    out.push("$clean_cell = root")
                     continue
                 }
             }
@@ -352,10 +406,10 @@ priv fn pick_repo_section(content: str) -> str {
             }
         }
     }
-    if has_repositories || !has_cells {
-        REPOSITORIES_SECTION
-    } else {
+    if has_cells || !has_repositories {
         CELLS_SECTION
+    } else {
+        REPOSITORIES_SECTION
     }
 }
 

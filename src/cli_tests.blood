@@ -10,10 +10,20 @@ test "parses all subcommands and flag styles" {
     assert wsu.cli.parse_args(["status", "-r", "upstream"])? == wsu.cli.Command.Status { remote: "upstream" }
     assert wsu.cli.parse_args(["status", "--remote=fork"])? == wsu.cli.Command.Status { remote: "fork" }
 
-    assert wsu.cli.parse_args(["init", "ws", "--user", "alice"])? == wsu.cli.Command.Init { name: "ws", user: "alice" }
-    assert wsu.cli.parse_args(["init", "-u=alice", "ws"])? == wsu.cli.Command.Init { name: "ws", user: "alice" }
+    assert wsu.cli.parse_args(["init", "ws"])? == wsu.cli.Command.Init { name: "ws", user: .None, remote: false }
+    assert wsu.cli.parse_args(["init", "ws", "--user", "alice"])? == wsu.cli.Command.Init { name: "ws", user: .Some("alice"), remote: false }
+    assert wsu.cli.parse_args(["init", "ws", "--remote", "-u=alice"])? == wsu.cli.Command.Init { name: "ws", user: .Some("alice"), remote: true }
 
-    assert wsu.cli.parse_args(["add", "my-lib", "-u", "alice"])? == wsu.cli.Command.Add { repo_name: "my-lib", user: "alice" }
+    assert wsu.cli.parse_args(["add", "my-lib", "-u", "alice"])?
+        == wsu.cli.Command.Add { repo_name: "my-lib", url: "git@github.com:alice/my-lib.git" }
+    assert wsu.cli.parse_args(["add", "my-lib", "-u", "alice", "--https"])?
+        == wsu.cli.Command.Add { repo_name: "my-lib", url: "https://github.com/alice/my-lib.git" }
+    assert wsu.cli.parse_args(["add", "git@github.com:alice/rules-blood.git"])?
+        == wsu.cli.Command.Add { repo_name: "rules-blood", url: "git@github.com:alice/rules-blood.git" }
+    assert wsu.cli.parse_args(["add", "https://github.com/alice/rules-rolldown/"])?
+        == wsu.cli.Command.Add { repo_name: "rules-rolldown", url: "https://github.com/alice/rules-rolldown/" }
+    assert wsu.cli.parse_args(["add", "/tmp/repos/shared-lib.git"])?
+        == wsu.cli.Command.Add { repo_name: "shared-lib", url: "/tmp/repos/shared-lib.git" }
 
     assert wsu.cli.parse_args(["create", "pkg", "/tmp/tpl", "--user", "alice", "--yes"])?
         == wsu.cli.Command.Create { repo_name: "pkg", template: "/tmp/tpl", user: "alice", yes: true }
@@ -64,4 +74,7 @@ test "invalid arguments produce ParseError" {
 
     let r5 = try wsu.cli.parse_args(["help", "nonexistent"])
     assert r5.is_err()
+
+    let r6 = try wsu.cli.parse_args(["init", "ws", "--remote"])
+    assert r6.is_err()
 }

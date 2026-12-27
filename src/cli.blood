@@ -9,13 +9,13 @@ pub struct ParseError {
 /// Parsed CLI command for `wsu`.
 @derive(Eq, Show)
 pub enum Command {
-    Add { repo_name: str, user: str }
+    Add { repo_name: str, url: str }
     Create { repo_name: str, template: str, user: str, yes: bool }
     Delete { repo_name: str, user: str, yes: bool }
     Rename { old_name: str, new_name: str, user: str, yes: bool }
     Remove { repo_name: str }
     Status { remote: str }
-    Init { name: str, user: str }
+    Init { name: str, user: Option<str>, remote: bool }
     Help { topic: Option<str> }
     Version
 }
@@ -31,13 +31,13 @@ pub fn help_text(topic: Option<str>) -> str {
         return root_help()
     }
     match sub {
-        "add" => "Clone an existing repository and update workspace\n\nUsage: wsu add <REPO_NAME> --user <USER>\n\nArguments:\n  <REPO_NAME>  Repository name to clone\n\nOptions:\n  -u, --user <USER>  GitHub username\n  -h, --help         Print help\n"
+        "add" => "Clone an existing repository as a Git submodule and update workspace\n\nUsage: wsu add <REPO_NAME> --user <USER> [--https]\n       wsu add <REPO_URL>\n\nArguments:\n  <REPO_NAME>  Repository name (cloned via SSH by default) or full Git URL\n\nOptions:\n  -u, --user <USER>  GitHub username (required unless <REPO_NAME> is a URL)\n      --https        Use HTTPS instead of SSH when resolving a GitHub repo name\n  -h, --help         Print help\n"
         "create" => "Create a new repository from a template path and update workspace\n\nUsage: wsu create <REPO_NAME> <TEMPLATE> --user <USER> [--yes]\n       wsu create <REPO_NAME> --template <TEMPLATE> --user <USER> [--yes]\n\nArguments:\n  <REPO_NAME>  Name of the repository to create\n  <TEMPLATE>   Path to the template directory\n\nOptions:\n  -t, --template <PATH>  Path to the template directory\n  -u, --user <USER>      GitHub username\n  -y, --yes              Skip confirmation prompt\n  -h, --help             Print help\n"
         "delete" => "Delete a repository from remote (and from workspace if it's added)\n\nUsage: wsu delete <REPO_NAME> --user <USER> [--yes]\n\nArguments:\n  <REPO_NAME>  Repository name to delete\n\nOptions:\n  -u, --user <USER>  GitHub username\n  -y, --yes          Skip confirmation prompt\n  -h, --help         Print help\n"
         "rename" => "Rename a repository (from workspace and remote, or just remote)\n\nUsage: wsu rename <OLD_NAME> <NEW_NAME> --user <USER> [--yes]\n\nArguments:\n  <OLD_NAME>  Current repository name\n  <NEW_NAME>  New repository name\n\nOptions:\n  -u, --user <USER>  GitHub username\n  -y, --yes          Skip confirmation prompt\n  -h, --help         Print help\n"
         "remove" => "Remove a repository from workspace (submodule and overrides only)\n\nUsage: wsu remove <REPO_NAME>\n\nArguments:\n  <REPO_NAME>  Repository name to remove from workspace\n\nOptions:\n  -h, --help  Print help\n"
         "status" => "Show status of all git repos in workspace\n\nUsage: wsu status [--remote <REMOTE>]\n\nOptions:\n  -r, --remote <REMOTE>  Git remote name [default: origin]\n  -h, --help             Print help\n\nLegend: A: ahead, B: behind, D: diverged, S: synced, N: new, *: active branch\n"
-        "init" => "Initialize a new workspace\n\nUsage: wsu init <NAME> --user <USER>\n\nArguments:\n  <NAME>  Workspace directory and repository name\n\nOptions:\n  -u, --user <USER>  GitHub username\n  -h, --help         Print help\n"
+        "init" => "Initialize a new workspace\n\nUsage: wsu init <NAME> [--remote --user <USER>]\n\nArguments:\n  <NAME>  Workspace directory name\n\nOptions:\n      --remote       Also create a private remote repository on GitHub via gh\n  -u, --user <USER>  GitHub username (required with --remote)\n  -h, --help         Print help\n"
         "help" => "Print this message or the help of the given subcommand(s)\n\nUsage: wsu help [COMMAND]\n"
         _ => root_help()
     }
@@ -155,6 +155,7 @@ priv fn parse_status(args: Vec<str>) -> Command fails { ParseError } {
 priv fn parse_init(args: Vec<str>) -> Command fails { ParseError } {
     let name: Option<str> = .None
     let user: Option<str> = .None
+    let remote = false
     let positional_only = false
     let i: u64 = 0
     while i < args.len() {
@@ -167,6 +168,11 @@ priv fn parse_init(args: Vec<str>) -> Command fails { ParseError } {
             }
             if a == "-h" || a == "--help" {
                 return Command.Help { topic: .Some("init") }
+            }
+            if a == "--remote" {
+                remote = true
+                i += 1
+                continue
             }
             if a == "-u" || a == "--user" {
                 let (val, next_i) = take_option_value(args, i, a)?
@@ -198,15 +204,45 @@ priv fn parse_init(args: Vec<str>) -> Command fails { ParseError } {
     let .Some(n) = name else {
         fail ParseError { message: "missing required argument <NAME> for 'init'" }
     }
-    let .Some(u) = user else {
-        fail ParseError { message: "missing required option --user <USER> for 'init'" }
+    if remote && user is .None {
+        fail ParseError { message: "option '--remote' requires --user <USER> for 'init'" }
     }
-    Command.Init { name: move n, user: move u }
+    Command.Init { name: move n, user: move user, remote }
+}
+
+priv fn is_git_url(spec: str) -> bool {
+    spec.contains("://")
+        || spec.starts_with("git@")
+        || spec.starts_with("/")
+        || spec.starts_with("./")
+        || spec.starts_with("../")
+        || spec.contains(":")
+}
+
+priv fn derive_repo_name(spec: str) -> str {
+    let end = spec.len()
+    while end > 0 && spec.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let trimmed = spec[0..end].clone()
+    let start: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '/' || b == ':' {
+            start = i + 1
+        }
+    }
+    let base = trimmed[start..trimmed.len()].clone()
+    if base.ends_with(".git") && base.len() > 4 {
+        return base[0..(base.len() - 4)].clone()
+    }
+    base
 }
 
 priv fn parse_add(args: Vec<str>) -> Command fails { ParseError } {
     let repo: Option<str> = .None
     let user: Option<str> = .None
+    let use_https = false
     let positional_only = false
     let i: u64 = 0
     while i < args.len() {
@@ -219,6 +255,11 @@ priv fn parse_add(args: Vec<str>) -> Command fails { ParseError } {
             }
             if a == "-h" || a == "--help" {
                 return Command.Help { topic: .Some("add") }
+            }
+            if a == "--https" {
+                use_https = true
+                i += 1
+                continue
             }
             if a == "-u" || a == "--user" {
                 let (val, next_i) = take_option_value(args, i, a)?
@@ -247,13 +288,25 @@ priv fn parse_add(args: Vec<str>) -> Command fails { ParseError } {
         }
         i += 1
     }
-    let .Some(r) = repo else {
+    let .Some(spec) = repo else {
         fail ParseError { message: "missing required argument <REPO_NAME> for 'add'" }
     }
-    let .Some(u) = user else {
-        fail ParseError { message: "missing required option --user <USER> for 'add'" }
+    if is_git_url(spec) {
+        let repo_name = derive_repo_name(spec)
+        if repo_name.is_empty() {
+            fail ParseError { message: "cannot derive repository name from '$spec'" }
+        }
+        return Command.Add { repo_name: move repo_name, url: move spec }
     }
-    Command.Add { repo_name: move r, user: move u }
+    let .Some(u) = user else {
+        fail ParseError { message: "missing required option --user <USER> for 'add' (or pass a full repository URL)" }
+    }
+    let url = if use_https {
+        "https://github.com/$u/$spec.git"
+    } else {
+        "git@github.com:$u/$spec.git"
+    }
+    Command.Add { repo_name: move spec, url: move url }
 }
 
 priv fn parse_create(args: Vec<str>) -> Command fails { ParseError } {

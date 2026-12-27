@@ -26,7 +26,7 @@ With `wsu`, every package stays a clean, focused, standalone Git repository with
 
 ## Building & Testing
 
-`wsu` is written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.22`) with zero external runtime dependencies beyond `git` and `gh` (GitHub CLI).
+`wsu` is written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.22`) with zero external runtime dependencies beyond `git` (and `gh` only for GitHub remote create/delete/rename operations).
 
 ### With Blood CLI
 
@@ -71,8 +71,8 @@ Running `wsu` with no subcommand defaults to `wsu status`.
 
 ### Command Details
 
-- `wsu init <name> -u <user>` — Initialize a new workspace directory with Git and create its remote GitHub repo.
-- `wsu add <repo_name> -u <user>` — Clone an existing repo as a Git submodule and wire Bazel/Buck2 local overrides.
+- `wsu init <name> [--remote -u <user>]` — Initialize a new local Git workspace directory (pass `--remote -u <user>` to also create a private remote GitHub repository via `gh`).
+- `wsu add <repo_name> -u <user> [--https]` / `wsu add <repo_url>` — Add an existing repository as a Git submodule using plain `git` (SSH `git@github.com:<user>/<repo>.git` by default, HTTPS with `--https`, or any full Git URL) and wire Bazel/Buck2 local overrides with zero `gh` calls.
 - `wsu create <repo_name> <template> -u <user> [-y]` (also supports `--template <path>`) — Create a new repo from a template directory, initialize Git + remote repo, and wire it into the workspace if run inside one.
 - `wsu remove <repo_name>` — Remove a local submodule checkout and restore remote Bazel/Buck2 fallback overrides without touching the remote repo.
 - `wsu delete <repo_name> -u <user> [-y]` — Remove from workspace (if present) and delete the remote repository via `gh`.
@@ -84,5 +84,5 @@ Running `wsu` with no subcommand defaults to `wsu status`.
 When a repository is added, created, renamed, or removed, `wsu` detects its build files (including polyglot repos with both Bazel and Buck2 manifests) and updates the workspace root configuration automatically:
 
 - **Bazel (`MODULE.bazel` / Bzlmod):** Detects `<repo>/MODULE.bazel`, wires `local_path_override(module_name = ..., path = ...)` inside a `# wsu:start` .. `# wsu:end` managed block in the workspace root `MODULE.bazel` (creating it if absent, and adding `bazel_dep` only if not already declared), and reversibly disables any conflicting remote override (`git_override`, `archive_override`, `single_version_override`, `multiple_version_override`). Removing the local checkout deletes the local override and restores the original remote dependency verbatim.
-- **Buck2 (`.buckconfig` `[repositories]` / `[cells]`):** Detects `<repo>/.buckconfig`, `.buckroot`, `BUCK`, or `BUCK.v2`, wires `<cell> = <repo>` under `[repositories]` (or `[cells]`) in the workspace root `.buckconfig` (creating `.buckconfig` and `.buckroot` if absent), and reversibly preserves any prior remote cell path (`# wsu:original:...`) and `[external_cells]` entry (`# wsu:remote-cell:...`) so removing the local checkout falls back cleanly to the remote cell.
+- **Buck2 (`.buckconfig` `[cells]` / `[repositories]`):** Detects `<repo>/.buckconfig`, `.buckroot`, `BUCK`, or `BUCK.v2`, resolves a valid Buck2 cell identifier from `.buckconfig` (`[cells]`/`[repositories]` self-cell or `[cell_aliases]`), `MODULE.bazel`, or the sanitized repository name (e.g. `rules-blood` -> `rules_blood`), wires `<cell> = <repo>` under `[cells]` (or existing `[repositories]`) in the workspace root `.buckconfig` (creating `.buckconfig` and `.buckroot` if absent), and reversibly preserves any prior remote cell path (`# wsu:original:...`) and `[external_cells]` entry (`# wsu:remote-cell:...`) so removing the local checkout falls back cleanly to the remote cell.
 - **Unified Status (`wsu status`):** Reports Git branch/dirty/sync state for the workspace root and every checked-out repository, annotated with active `[bazel:<module>]` / `[buck2:<cell>]` overrides and flagging missing local checkouts.
