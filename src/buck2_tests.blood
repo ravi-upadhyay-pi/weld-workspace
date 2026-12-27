@@ -7,7 +7,6 @@ test "add and remove preserves remote cell and external_cells fallback" {
     assert added.contains("my_lib = my-lib\n")
     assert added.contains("# wsu:original:my_lib = external/my_lib\n")
     assert added.contains("# wsu:remote-cell:my_lib = git\n")
-    assert wsu.buck2.collect_active_external_cells(added).is_empty()
 
     let overrides = wsu.buck2.parse_workspace_overrides(added)
     assert overrides.len() == 2
@@ -17,7 +16,7 @@ test "add and remove preserves remote cell and external_cells fallback" {
     assert overrides[1].path == "my-lib"
     assert overrides[1].managed
 
-    let removed = wsu.buck2.remove_override_from_content(added, "my-lib", Set.new())
+    let removed = wsu.buck2.remove_override_from_content(added, "my-lib")
     assert removed == initial
 }
 
@@ -27,7 +26,7 @@ test "add and remove without prior entry restores clean repositories section" {
     let added = wsu.buck2.add_override_to_content(initial, "pkg", "pkg")
     assert added.contains("# wsu:local:pkg\npkg = pkg\n")
 
-    let removed = wsu.buck2.remove_override_from_content(added, "pkg", Set.new())
+    let removed = wsu.buck2.remove_override_from_content(added, "pkg")
     assert removed == initial
 }
 
@@ -88,11 +87,9 @@ test "filesystem add resolves cell name from cell_aliases MODULE.bazel or saniti
         let o2 = wsu.buck2.add_to_workspace(root, "rules-rolldown")?
         let o3 = wsu.buck2.add_to_workspace(root, "aadhyaa-learning")?
 
-        assert o1.cell_name == "rules_blood"
-        assert o1.created_root
-        assert o2.cell_name == "rules_rolldown"
-        assert !o2.created_root
-        assert o3.cell_name == "aadhyaa_learning"
+        assert o1 == "rules_blood"
+        assert o2 == "rules_rolldown"
+        assert o3 == "aadhyaa_learning"
 
         let cfg = std.sys.Fs.read_text(std.path.join(root, ".buckconfig"))?
         assert cfg.contains("[cells]\nroot = .\n")
@@ -116,7 +113,7 @@ test "existing cells section is reused instead of adding repositories" {
     assert !added.contains("[repositories]")
     assert added.contains("lib_a = lib-a\n")
 
-    let removed = wsu.buck2.remove_override_from_content(added, "lib-a", Set.new())
+    let removed = wsu.buck2.remove_override_from_content(added, "lib-a")
     assert removed == initial
 }
 
@@ -125,7 +122,7 @@ test "preserves comments and trailing blanks between sections" {
     let added = wsu.buck2.add_override_to_content(initial, "mod_a", "mod-a")
     assert added == "; workspace config\n[repositories]\nroot = .\n# wsu:local:mod_a\nmod_a = mod-a\n\n[build]\nexecution_platforms = //:platforms\n"
 
-    let removed = wsu.buck2.remove_override_from_content(added, "mod-a", Set.new())
+    let removed = wsu.buck2.remove_override_from_content(added, "mod-a")
     assert removed == initial
 }
 
@@ -142,10 +139,9 @@ test "filesystem add creates buckroot and rename preserves custom cell name" {
         )?
         assert wsu.buck2.is_repo(root, "core-repo")
         let outcome = wsu.buck2.add_to_workspace(root, "core-repo")?
-        assert outcome.cell_name == "acme_core"
-        assert outcome.created_root
+        assert outcome == "acme_core"
         assert std.sys.Fs.exists(std.path.join(root, ".buckroot"))?
-        assert wsu.buck2.has_workspace_entry(root, "core-repo")?
+        assert !wsu.buck2.workspace_overrides(root)?.is_empty()
 
         // Custom cell name is preserved on rename.
         std.sys.Fs.rename(pkg_dir, std.path.join(root, "acme-core-repo"))?
@@ -154,6 +150,50 @@ test "filesystem add creates buckroot and rename preserves custom cell name" {
         assert pkg_cfg.contains("acme_core = .")
 
         let _ = wsu.buck2.remove_from_workspace(root, "core-repo")?
-        assert !wsu.buck2.has_workspace_entry(root, "core-repo")?
+        assert wsu.buck2.workspace_overrides(root)?.is_empty()
     }
+}
+
+test "remove reports settings that still refer to a hand-written Buck2-only cell" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-buck2-leftovers-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let config_path = std.path.join(tmp.path(), ".buckconfig")
+        std.sys.write_text(config_path, """
+            [cells]
+            root = .
+            # wsu:local:rules_blood
+            rules_blood = rules-blood
+            letter_games = letter-games
+            toolchains = letter-games/toolchains
+
+            [parser]
+            target_platform_detector_spec = target:root//...->prelude//:default target:letter_games//...->prelude//:default
+
+            [project]
+            ignore = .git, letter-games/.git
+            """)?
+
+        let leftovers = wsu.buck2.remove_from_workspace(tmp.path(), "letter-games")?
+
+        assert leftovers == .Some(["toolchains", "target_platform_detector_spec", "ignore"])
+        let config = std.sys.Fs.read_text(config_path)?
+        assert !config.contains("letter_games = ")
+        assert config.contains("# wsu:local:rules_blood\nrules_blood = rules-blood\n")
+        assert wsu.buck2.remove_from_workspace(tmp.path(), "letter-games")? is .None
+    }
+}
+
+test "remove keeps a cell that shares the name but points elsewhere" {
+    let content = "[cells]\nroot = .\nmy_lib = vendor/my_lib\n"
+
+    assert wsu.buck2.remove_override_from_content(content, "my-lib") == content
+}
+
+test "add takes over a hand-written entry for the same directory" {
+    let content = "[cells]\nroot = .\nmy_lib = ./my-lib/\n"
+
+    let added = wsu.buck2.add_override_to_content(content, "my_lib", "my-lib")
+
+    assert added == "[cells]\nroot = .\n# wsu:local:my_lib\nmy_lib = my-lib\n"
 }

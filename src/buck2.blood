@@ -2,161 +2,90 @@ namespace wsu.buck2
 
 priv const BUCKCONFIG: str = ".buckconfig"
 priv const BUCKROOT: str = ".buckroot"
-priv const REPOSITORIES_SECTION: str = "repositories"
 priv const CELLS_SECTION: str = "cells"
+/// Older name of `[cells]`, which Buck2 still reads when there is no `[cells]`.
+priv const REPOSITORIES_SECTION: str = "repositories"
 priv const CELL_ALIASES_SECTION: str = "cell_aliases"
 priv const EXTERNAL_CELLS_SECTION: str = "external_cells"
-priv const WSU_LOCAL_PREFIX: str = "# wsu:local:"
-priv const WSU_ORIGINAL_PREFIX: str = "# wsu:original:"
-priv const WSU_REMOTE_CELL_PREFIX: str = "# wsu:remote-cell:"
+priv const LOCAL_MARKER: str = "# wsu:local:"
+priv const ORIGINAL_MARKER: str = "# wsu:original:"
+priv const REMOTE_CELL_MARKER: str = "# wsu:remote-cell:"
 
-/// A local cell override configured in the workspace root `.buckconfig`.
+/// A cell in the workspace `.buckconfig` that points at a local directory.
 @derive(Eq, Show)
 pub struct Buck2Override {
     pub cell_name: str
     pub path: str
+    /// Whether `wsu` added the entry.
     pub managed: bool
-}
-
-/// Summary returned when wiring a Buck2 cell into the workspace root `.buckconfig`.
-@derive(Eq, Show)
-pub struct AddOutcome {
-    pub cell_name: str
-    pub created_root: bool
-}
-
-priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
-    try {
-        .Some(std.sys.Fs.read_text(path)?)
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => .None
-    }
 }
 
 /// Returns true when `<root>/<repo_name>` contains `.buckconfig`, `.buckroot`, `BUCK`, or `BUCK.v2`.
 pub fn is_repo(root: str, repo_name: str) -> bool needs { std.sys.Fs } {
-    let base = std.path.join(root, repo_name)
-    wsu.workspace.path_exists(std.path.join(base, BUCKCONFIG))
-        || wsu.workspace.path_exists(std.path.join(base, BUCKROOT))
-        || wsu.workspace.path_exists(std.path.join(base, "BUCK"))
-        || wsu.workspace.path_exists(std.path.join(base, "BUCK.v2"))
+    let directory = std.path.join(root, repo_name)
+    [BUCKCONFIG, BUCKROOT, "BUCK", "BUCK.v2"].any({ file => wsu.workspace.path_exists(std.path.join(directory, file)) })
 }
 
-/// Returns local cell overrides configured in `<root>/.buckconfig`.
+/// Returns the cells in `<root>/.buckconfig` that point at local directories.
 pub fn workspace_overrides(root: str) -> Vec<Buck2Override> needs { std.sys.Fs } fails { wsu.error.WsuError } {
     parse_workspace_overrides(wsu.workspace.read_text_or_empty(std.path.join(root, BUCKCONFIG))?)
 }
 
-/// Returns true when `<root>/.buckconfig` has a cell entry pointing to `repo_name`.
-pub fn has_workspace_entry(
-    root: str,
-    repo_name: str,
-) -> bool needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let target = wsu.workspace.normalize_rel_path(repo_name)
-    for entry in workspace_overrides(root)? {
-        if wsu.workspace.normalize_rel_path(entry.path) == target {
-            return true
-        }
-    }
-    false
-}
-
-/// Wires `<repo_name>` into `<root>/.buckconfig` (and creates `.buckroot` when initializing).
+/// Adds a cell for `<root>/<repo_name>` to `<root>/.buckconfig`, creating the file and `.buckroot` if absent.
+/// Returns the cell name.
 pub fn add_to_workspace(
     root: str,
     repo_name: str,
-) -> AddOutcome needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    if !is_repo(root, repo_name) {
-        fail wsu.error.msg("Package '$repo_name' does not have Buck2 configuration files")
+) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let cell_name = package_cell_name(root, repo_name)?
+    let config_path = std.path.join(root, BUCKCONFIG)
+    if !wsu.workspace.path_exists(config_path) {
+        wsu.workspace.write_text(std.path.join(root, BUCKROOT), "")?
     }
-    let cell_name = read_package_cell_name(root, repo_name)
-    let root_cfg = std.path.join(root, BUCKCONFIG)
-    let workspace_missing = !wsu.workspace.path_exists(root_cfg)
-    let content = read_or_init_workspace_buckconfig(root)?
-    let updated = add_override_to_content(content, cell_name, repo_name)
-    wsu.workspace.write_text(root_cfg, updated)?
-    if workspace_missing {
-        let root_marker = std.path.join(root, BUCKROOT)
-        if !wsu.workspace.path_exists(root_marker) {
-            wsu.workspace.write_text(root_marker, "")?
-        }
-    }
-    AddOutcome { cell_name: move cell_name, created_root: workspace_missing }
+    let content = wsu.workspace.read_text_or_empty(config_path)?
+    wsu.workspace.write_text(config_path, add_override_to_content(content, cell_name, repo_name))?
+    cell_name
 }
 
-/// Removes local cell overrides for `repo_name` from `<root>/.buckconfig` and restores remote cells.
+/// Removes the cells that point at `repo_name` from `<root>/.buckconfig` and restores what they replaced.
+/// Returns the settings that still refer to the repository, or `.None` when no cell pointed at it.
 pub fn remove_from_workspace(
     root: str,
     repo_name: str,
-) -> bool needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let root_cfg = std.path.join(root, BUCKCONFIG)
-    if !wsu.workspace.path_exists(root_cfg) {
-        return false
+) -> Option<Vec<str>> needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let config_path = std.path.join(root, BUCKCONFIG)
+    let content = wsu.workspace.read_text_or_empty(config_path)?
+    let cells = cells_at_path(parse_lines(content), repo_name)
+    if cells.is_empty() {
+        return .None
     }
-    let target_cells: Set<str> = Set.new()
-    let pkg_dir = std.path.join(root, repo_name)
-    if read_text_opt(std.path.join(pkg_dir, BUCKCONFIG)) is .Some(pkg_content) {
-        if parse_self_cell_name(pkg_content) is .Some(cell) {
-            let _ = target_cells.insert(move cell)
-        }
-    }
-    if read_text_opt(std.path.join(pkg_dir, "MODULE.bazel")) is .Some(mod_content) {
-        if wsu.bazel.parse_module_metadata(mod_content) is .Some(meta) {
-            let _ = target_cells.insert(sanitize_cell_name(meta.name))
-        }
-    }
-    let content = wsu.workspace.read_text(root_cfg)?
-    let updated = remove_override_from_content(content, repo_name, target_cells)
-    wsu.workspace.write_text(root_cfg, updated)?
-    true
+    let updated = remove_override_from_content(content, repo_name)
+    wsu.workspace.write_text(config_path, updated)?
+    .Some(settings_referring_to(updated, cells, repo_name))
 }
 
-/// Updates the self-referential cell entry inside `<root>/<package_name>/.buckconfig`.
+/// Names the package's own cell after `package_name` if its `.buckconfig` declares one.
 pub fn set_package_name(
     root: str,
     package_name: str,
 ) needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let cfg_path = std.path.join(std.path.join(root, package_name), BUCKCONFIG)
-    if !wsu.workspace.path_exists(cfg_path) {
-        return
+    let config_path = std.path.join(std.path.join(root, package_name), BUCKCONFIG)
+    let content = wsu.workspace.read_text_or_empty(config_path)?
+    if parse_self_cell_name(content) is .Some(_) {
+        wsu.workspace.write_text(config_path, rename_self_cell_in_content(content, package_name))?
     }
-    let content = wsu.workspace.read_text(cfg_path)?
-    let updated = rename_self_cell_in_content(content, sanitize_cell_name(package_name))
-    wsu.workspace.write_text(cfg_path, updated)?
 }
 
-/// Renames the self-referential cell in `<root>/<new_name>/.buckconfig` only if it matched `old_name`.
+/// Renames the own cell of `<root>/<new_name>` if it was named after `old_name`.
 pub fn rename_package(
     root: str,
     old_name: str,
     new_name: str,
 ) needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let cfg_path = std.path.join(std.path.join(root, new_name), BUCKCONFIG)
-    if !wsu.workspace.path_exists(cfg_path) {
-        return
+    let content = wsu.workspace.read_text_or_empty(std.path.join(std.path.join(root, new_name), BUCKCONFIG))?
+    if parse_self_cell_name(content) == .Some(sanitize_cell_name(old_name)) {
+        set_package_name(root, new_name)?
     }
-    let content = wsu.workspace.read_text(cfg_path)?
-    if parse_self_cell_name(content) is .Some(cell) {
-        if cell == old_name || cell == sanitize_cell_name(old_name) {
-            set_package_name(root, new_name)?
-        }
-    }
-}
-
-priv fn read_or_init_workspace_buckconfig(root: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let root_cfg = std.path.join(root, BUCKCONFIG)
-    if !wsu.workspace.path_exists(root_cfg) {
-        return default_workspace_buckconfig()
-    }
-    let content = wsu.workspace.read_text(root_cfg)?
-    if content.trim().is_empty() {
-        return default_workspace_buckconfig()
-    }
-    content
-}
-
-priv fn default_workspace_buckconfig() -> str {
-    "[$CELLS_SECTION]\nroot = .\n"
 }
 
 /// Normalizes a name into a valid Buck2 cell identifier matching `[a-z][a-z0-9_]*`.
@@ -164,457 +93,210 @@ pub fn sanitize_cell_name(raw: str) -> str {
     wsu.workspace.sanitize_name(raw, "_", "cell")
 }
 
-priv fn read_package_cell_name(root: str, repo_name: str) -> str needs { std.sys.Fs } {
-    let pkg_dir = std.path.join(root, repo_name)
-    if read_text_opt(std.path.join(pkg_dir, BUCKCONFIG)) is .Some(content) {
-        if parse_self_cell_name(content) is .Some(cell) {
-            return cell
-        }
+priv fn package_cell_name(root: str, repo_name: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let directory = std.path.join(root, repo_name)
+    let config = wsu.workspace.read_text_or_empty(std.path.join(directory, BUCKCONFIG))?
+    if parse_self_cell_name(config) is .Some(cell) {
+        return cell
     }
-    if read_text_opt(std.path.join(pkg_dir, "MODULE.bazel")) is .Some(mod_content) {
-        if wsu.bazel.parse_module_metadata(mod_content) is .Some(meta) {
-            return sanitize_cell_name(meta.name)
-        }
+    let module = wsu.workspace.read_text_or_empty(std.path.join(directory, "MODULE.bazel"))?
+    match wsu.bazel.parse_module_metadata(module) {
+        .Some(meta) => sanitize_cell_name(meta.name)
+        .None => sanitize_cell_name(repo_name)
     }
-    sanitize_cell_name(repo_name)
 }
 
-/// Extracts the self-referential cell name (`<cell> = .` in `[cells]`/`[repositories]` or `<cell> = root` in `[cell_aliases]`).
+/// Returns the name a `.buckconfig` gives its own cell: `<cell> = .`, or else an alias `<cell> = root`.
 pub fn parse_self_cell_name(content: str) -> Option<str> {
-    let section = ""
-    let alias_match: Option<str> = .None
-    for line in content.lines() {
-        if parse_section_header(line) is .Some(header) {
-            section = move header
-            continue
-        }
-        if is_repo_section(section) {
-            if parse_key_value(line) is .Some(pair) {
-                if pair.0 != "root" && wsu.workspace.normalize_rel_path(pair.1) == "." {
-                    return .Some(sanitize_cell_name(pair.0))
-                }
+    let alias: Option<str> = .None
+    for line in parse_lines(content) {
+        if is_self_entry(line) {
+            if line.section != CELL_ALIASES_SECTION {
+                return .Some(sanitize_cell_name(line.key))
             }
-        } else if section == CELL_ALIASES_SECTION && alias_match is .None {
-            if parse_key_value(line) is .Some(pair) {
-                if pair.0 != "root" && pair.1 == "root" {
-                    alias_match = .Some(sanitize_cell_name(pair.0))
-                }
+            if alias is .None {
+                alias = .Some(sanitize_cell_name(line.key))
             }
         }
     }
-    alias_match
+    alias
 }
 
-/// Rewrites `<cell> = .` in `[cells]`/`[repositories]` and `<cell> = root` in `[cell_aliases]`.
-pub fn rename_self_cell_in_content(content: str, new_cell: str) -> str {
-    let clean_cell = sanitize_cell_name(new_cell)
-    let section = ""
+/// Renames the entries that name the `.buckconfig`'s own cell.
+pub fn rename_self_cell_in_content(content: str, new_name: str) -> str {
+    let cell_name = sanitize_cell_name(new_name)
     let out: Vec<str> = []
-    for line in content.lines() {
-        if parse_section_header(line) is .Some(header) {
-            section = move header
-            out.push(line.clone())
-            continue
-        }
-        if is_repo_section(section) {
-            if parse_key_value(line) is .Some(pair) {
-                if pair.0 != "root" && wsu.workspace.normalize_rel_path(pair.1) == "." {
-                    out.push("$clean_cell = .")
-                    continue
-                }
-            }
-        } else if section == CELL_ALIASES_SECTION {
-            if parse_key_value(line) is .Some(pair) {
-                if pair.0 != "root" && pair.1 == "root" {
-                    out.push("$clean_cell = root")
-                    continue
-                }
-            }
-        }
-        out.push(line.clone())
+    for line in parse_lines(content) {
+        out.push(if is_self_entry(line) { "$cell_name = ${line.value}" } else { line.text.clone() })
     }
-    format_lines(out)
+    join_lines(out)
 }
 
-/// Parses active local cell overrides from `.buckconfig` content.
+/// Returns the cells in `.buckconfig` content that point at local directories.
 pub fn parse_workspace_overrides(content: str) -> Vec<Buck2Override> {
-    let external_cells = collect_active_external_cells(content)
+    let lines = parse_lines(content)
     let overrides: Vec<Buck2Override> = []
-    let section = ""
-    let pending_managed_cell: Option<str> = .None
-    for line in content.lines() {
-        if parse_section_header(line) is .Some(header) {
-            section = move header
-            pending_managed_cell = .None
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        let is_external = lines.any({ other => other.section == EXTERNAL_CELLS_SECTION && other.key == line.key })
+        if !is_cell_entry(line) || is_external || wsu.workspace.normalize_rel_path(line.value) == "." {
             continue
         }
-        if !is_repo_section(section) {
-            continue
-        }
-        if parse_local_marker(line) is .Some(managed_cell) {
-            pending_managed_cell = .Some(move managed_cell)
-            continue
-        }
-        if parse_key_value(line) is .Some(pair) {
-            let managed = match pending_managed_cell {
-                .Some(mc) => mc == pair.0
-                .None => false
-            }
-            pending_managed_cell = .None
-            if pair.0 == "root"
-                || wsu.workspace.normalize_rel_path(pair.1) == "."
-                || external_cells.contains(pair.0)
-            {
-                continue
-            }
-            overrides.push(Buck2Override {
-                cell_name: pair.0.clone()
-                path: pair.1.clone()
-                managed
-            })
-            continue
-        }
-        if !line.trim().is_empty() && !is_comment_line(line) {
-            pending_managed_cell = .None
-        }
+        let managed = i > 0 && lines[i - 1].text == "$LOCAL_MARKER${line.key}"
+        overrides.push(Buck2Override { cell_name: line.key.clone(), path: line.value.clone(), managed })
     }
     overrides
 }
 
-/// Collects active keys declared under `[external_cells]`.
-pub fn collect_active_external_cells(content: str) -> Set<str> {
-    let cells: Set<str> = Set.new()
+/// Points `cell_name` at `repo_name`, keeping any entry it replaces in a comment.
+pub fn add_override_to_content(content: str, cell_name: str, repo_name: str) -> str {
+    let lines = parse_lines(ensure_cells_section(remove_override_from_content(content, repo_name)))
+    let has_cells = lines.any({ line => line.section == CELLS_SECTION })
+    let section = if has_cells { CELLS_SECTION } else { REPOSITORIES_SECTION }
+    let section_end: u64 = 0
+    let is_replacing = false
+    for i in 0..lines.len() {
+        if lines[i].section == section && !lines[i].text.trim().is_empty() {
+            section_end = i
+            is_replacing = is_replacing || lines[i].key == cell_name
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        let is_replaced = line.section == section && line.key == cell_name
+        if is_replaced {
+            out.push("$ORIGINAL_MARKER${line.text.trim()}")
+        } else if line.section == EXTERNAL_CELLS_SECTION && line.key == cell_name {
+            out.push("$REMOTE_CELL_MARKER${line.text.trim()}")
+        } else {
+            out.push(line.text.clone())
+        }
+        if is_replaced || (i == section_end && !is_replacing) {
+            out.push("$LOCAL_MARKER$cell_name")
+            out.push("$cell_name = $repo_name")
+        }
+    }
+    join_lines(out)
+}
+
+/// Removes the cells that point at `repo_name` and restores the entries they replaced.
+pub fn remove_override_from_content(content: str, repo_name: str) -> str {
+    let lines = parse_lines(content)
+    let cells = cells_at_path(lines, repo_name)
+    if cells.is_empty() {
+        return content.clone()
+    }
+    let out: Vec<str> = []
+    for line in lines {
+        if points_at(line, repo_name) {
+            if !out.is_empty() && out[out.len() - 1] == "$LOCAL_MARKER${line.key}" {
+                out.truncate(out.len() - 1)
+            }
+            if !out.is_empty() && uncomment(out[out.len() - 1], ORIGINAL_MARKER, [line.key.clone()]) is .Some(original) {
+                out.truncate(out.len() - 1)
+                out.push(move original)
+            }
+        } else {
+            out.push(uncomment(line.text, REMOTE_CELL_MARKER, cells) ?? line.text.clone())
+        }
+    }
+    join_lines(out)
+}
+
+/// Returns the keys whose values name one of `cells` or a path inside `repo_name`.
+priv fn settings_referring_to(content: str, cells: Vec<str>, repo_name: str) -> Vec<str> {
+    let repo = wsu.workspace.normalize_rel_path(repo_name)
+    let settings: Vec<str> = []
+    for line in parse_lines(content) {
+        // Values can be lists, and target patterns can follow a `target:` prefix.
+        let words = std.text.split_whitespace(line.value.replace(",", " ").replace(":", " "))
+        let refers = words.any({ word =>
+            word == repo || word.starts_with("$repo/") || cells.any({ cell => word.starts_with("$cell//") })
+        })
+        if refers && !settings.contains(line.key) {
+            settings.push(line.key.clone())
+        }
+    }
+    settings
+}
+
+/// One line of a `.buckconfig` and its section. `key` and `value` are "" unless the line is `key = value`.
+priv struct Line {
+    text: str
+    section: str
+    key: str = ""
+    value: str = ""
+}
+
+priv fn parse_lines(content: str) -> Vec<Line> {
+    let lines: Vec<Line> = []
     let section = ""
-    for line in content.lines() {
-        if parse_section_header(line) is .Some(header) {
-            section = move header
+    for text in content.lines() {
+        let trimmed = text.trim()
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            section = trimmed[1..(trimmed.len() - 1)].trim()
+        }
+        let equals = trimmed.find("=") ?? 0
+        if equals == 0 || trimmed.starts_with("#") || trimmed.starts_with(";") {
+            lines.push(Line { text: text.clone(), section: section.clone() })
             continue
         }
-        if section == EXTERNAL_CELLS_SECTION {
-            if parse_key_value(line) is .Some(pair) {
-                let _ = cells.insert(pair.0.clone())
-            }
+        lines.push(Line {
+            text: text.clone()
+            section: section.clone()
+            key: trimmed[0..equals].trim()
+            value: trimmed[(equals + 1)..trimmed.len()].trim()
+        })
+    }
+    lines
+}
+
+priv fn is_cell_entry(line: Line) -> bool {
+    !line.key.is_empty() && (line.section == CELLS_SECTION || line.section == REPOSITORIES_SECTION)
+}
+
+priv fn is_self_entry(line: Line) -> bool {
+    if line.key == "root" {
+        return false
+    }
+    (is_cell_entry(line) && wsu.workspace.normalize_rel_path(line.value) == ".")
+        || (line.section == CELL_ALIASES_SECTION && line.value == "root")
+}
+
+priv fn points_at(line: Line, repo_name: str) -> bool {
+    is_cell_entry(line)
+        && wsu.workspace.normalize_rel_path(line.value) == wsu.workspace.normalize_rel_path(repo_name)
+}
+
+priv fn cells_at_path(lines: Vec<Line>, repo_name: str) -> Vec<str> {
+    let cells: Vec<str> = []
+    for line in lines {
+        if points_at(line, repo_name) {
+            cells.push(line.key.clone())
         }
     }
     cells
 }
 
-priv struct RepoEntryTarget {
-    section: str
-    cell_name: str
-    repo_name: str
+/// Returns the entry that `marker` comments out in `text` when it is for one of `cells`.
+priv fn uncomment(text: str, marker: str, cells: Vec<str>) -> Option<str> {
+    let entry = std.text.strip_prefix(text, marker) ?? return .None
+    if cells.contains(parse_lines(entry)[0].key) { .Some(move entry) } else { .None }
 }
 
-/// Wires `<cell_name> = <repo_name>` into `.buckconfig`, reversibly disabling any remote cell config.
-pub fn add_override_to_content(content: str, cell_name: str, repo_name: str) -> str {
-    let target_section = pick_repo_section(content)
-    let normalized = ensure_repo_section(content, target_section)
-    let target = RepoEntryTarget {
-        section: move target_section
-        cell_name: cell_name.clone()
-        repo_name: repo_name.clone()
+priv fn ensure_cells_section(content: str) -> str {
+    let has_section = parse_lines(content).any({ line =>
+        line.section == CELLS_SECTION || line.section == REPOSITORIES_SECTION
+    })
+    if has_section {
+        return content.clone()
     }
-    let with_repo = upsert_repo_entry(normalized, target)
-    disable_external_cell(with_repo, cell_name)
+    let existing = content.trim_end()
+    let separator = if existing.is_empty() { "" } else { "\n\n" }
+    "$existing$separator[$CELLS_SECTION]\nroot = .\n"
 }
 
-/// Removes local overrides for `repo_name` and restores prior remote cell paths and `[external_cells]`.
-pub fn remove_override_from_content(
-    content: str,
-    repo_name: str,
-    known_cells: Set<str>,
-) -> str {
-    let norm_repo = wsu.workspace.normalize_rel_path(repo_name)
-    let target_cells: Set<str> = Set.new()
-    for c in known_cells.items_view() {
-        let _ = target_cells.insert(c.clone())
-    }
-    for entry in parse_workspace_overrides(content) {
-        if wsu.workspace.normalize_rel_path(entry.path) == norm_repo {
-            let _ = target_cells.insert(entry.cell_name.clone())
-        }
-    }
-    let without_repo = restore_or_remove_repo_entry(content, norm_repo, target_cells)
-    restore_external_cells(without_repo, target_cells)
-}
-
-priv fn pick_repo_section(content: str) -> str {
-    let has_repositories = false
-    let has_cells = false
-    for line in content.lines() {
-        if parse_section_header(line) is .Some(header) {
-            if header == REPOSITORIES_SECTION {
-                has_repositories = true
-            } else if header == CELLS_SECTION {
-                has_cells = true
-            }
-        }
-    }
-    if has_cells || !has_repositories {
-        CELLS_SECTION
-    } else {
-        REPOSITORIES_SECTION
-    }
-}
-
-priv fn ensure_repo_section(content: str, target_section: str) -> str {
-    for line in content.lines() {
-        if parse_section_header(line) is .Some(header) {
-            if header == target_section {
-                return content.clone()
-            }
-        }
-    }
-    let trimmed = content.trim_end()
-    if trimmed.is_empty() {
-        return "[$target_section]\nroot = .\n"
-    }
-    "$trimmed\n\n[$target_section]\nroot = .\n"
-}
-
-priv fn upsert_repo_entry(content: str, target: RepoEntryTarget) -> str {
-    let target_section = target.section.clone()
-    let cell_name = target.cell_name.clone()
-    let repo_name = target.repo_name.clone()
-    let lines = content.lines()
-    let out: Vec<str> = []
-    let section = ""
-    let replaced = false
-    for i in 0..lines.len() {
-        let line = lines[i].clone()
-        if parse_section_header(line) is .Some(header) {
-            if section == target_section && !replaced {
-                insert_managed_entry_before_trailing_blanks(mut out, cell_name, repo_name)
-                replaced = true
-            }
-            section = move header
-            out.push(move line)
-            continue
-        }
-        if section == target_section {
-            if parse_key_value(line) is .Some(pair) {
-                if pair.0 == cell_name {
-                    let has_original = has_preceding_original(out, cell_name)
-                    let has_local = if !out.is_empty() {
-                        match parse_local_marker(out[out.len() - 1]) {
-                            .Some(c) => c == cell_name
-                            .None => false
-                        }
-                    } else {
-                        false
-                    }
-                    if !has_original
-                        && wsu.workspace.normalize_rel_path(pair.1)
-                            != wsu.workspace.normalize_rel_path(repo_name)
-                    {
-                        out.push("$WSU_ORIGINAL_PREFIX$cell_name = ${pair.1}")
-                    }
-                    if !has_local {
-                        out.push("$WSU_LOCAL_PREFIX$cell_name")
-                    }
-                    out.push("$cell_name = $repo_name")
-                    replaced = true
-                    continue
-                }
-            }
-        }
-        out.push(move line)
-    }
-    if section == target_section && !replaced {
-        insert_managed_entry_before_trailing_blanks(mut out, cell_name, repo_name)
-    }
-    format_lines(out)
-}
-
-priv fn has_preceding_original(out: Vec<str>, cell_name: str) -> bool {
-    let idx = out.len()
-    while idx > 0 {
-        idx -= 1
-        let line = out[idx].clone()
-        if parse_local_marker(line) is .Some(c) {
-            if c == cell_name {
-                continue
-            }
-        }
-        if parse_original_marker(line) is .Some(pair) {
-            return pair.0 == cell_name
-        }
-        return false
-    }
-    false
-}
-
-priv fn insert_managed_entry_before_trailing_blanks(
-    mut out: Vec<str>,
-    cell_name: str,
-    repo_name: str,
-) {
-    let trailing_blanks: u64 = 0
-    while !out.is_empty() && out[out.len() - 1].trim().is_empty() {
-        let _ = out.pop() ?? ""
-        trailing_blanks += 1
-    }
-    out.push("$WSU_LOCAL_PREFIX$cell_name")
-    out.push("$cell_name = $repo_name")
-    for _ in 0..trailing_blanks {
-        out.push("")
-    }
-}
-
-priv fn disable_external_cell(content: str, cell_name: str) -> str {
-    let out: Vec<str> = []
-    let section = ""
-    for line in content.lines() {
-        if parse_section_header(line) is .Some(header) {
-            section = move header
-            out.push(line.clone())
-            continue
-        }
-        if section == EXTERNAL_CELLS_SECTION {
-            if parse_key_value(line) is .Some(pair) {
-                if pair.0 == cell_name {
-                    out.push("$WSU_REMOTE_CELL_PREFIX${pair.0} = ${pair.1}")
-                    continue
-                }
-            }
-        }
-        out.push(line.clone())
-    }
-    format_lines(out)
-}
-
-priv fn restore_or_remove_repo_entry(
-    content: str,
-    norm_repo: str,
-    target_cells: Set<str>,
-) -> str {
-    let out: Vec<str> = []
-    let section = ""
-    for line in content.lines() {
-        if parse_section_header(line) is .Some(header) {
-            section = move header
-            out.push(line.clone())
-            continue
-        }
-        if is_repo_section(section) {
-            if parse_original_marker(line) is .Some(pair) {
-                if target_cells.contains(pair.0) {
-                    out.push("${pair.0} = ${pair.1}")
-                    continue
-                }
-            }
-            if parse_local_marker(line) is .Some(cell) {
-                if target_cells.contains(cell) {
-                    continue
-                }
-            }
-            if parse_key_value(line) is .Some(pair) {
-                if target_cells.contains(pair.0)
-                    || wsu.workspace.normalize_rel_path(pair.1) == norm_repo
-                {
-                    continue
-                }
-            }
-        }
-        out.push(line.clone())
-    }
-    format_lines(out)
-}
-
-priv fn restore_external_cells(content: str, target_cells: Set<str>) -> str {
-    let out: Vec<str> = []
-    let section = ""
-    for line in content.lines() {
-        if parse_section_header(line) is .Some(header) {
-            section = move header
-            out.push(line.clone())
-            continue
-        }
-        if section == EXTERNAL_CELLS_SECTION {
-            if parse_remote_cell_marker(line) is .Some(pair) {
-                if target_cells.contains(pair.0) {
-                    out.push("${pair.0} = ${pair.1}")
-                    continue
-                }
-            }
-        }
-        out.push(line.clone())
-    }
-    format_lines(out)
-}
-
-priv fn is_repo_section(section: str) -> bool {
-    section == REPOSITORIES_SECTION || section == CELLS_SECTION
-}
-
-priv fn is_comment_line(line: str) -> bool {
-    let trimmed = line.trim_start()
-    trimmed.starts_with("#") || trimmed.starts_with(";")
-}
-
-priv fn parse_section_header(line: str) -> Option<str> {
-    let trimmed = line.trim()
-    if trimmed.len() >= 2 && trimmed.starts_with("[") && trimmed.ends_with("]") {
-        let inner = trimmed[1..(trimmed.len() - 1)].trim()
-        return .Some(move inner)
-    }
-    .None
-}
-
-priv fn parse_key_value(line: str) -> Option<(str, str)> {
-    let trimmed = line.trim()
-    if trimmed.is_empty() || is_comment_line(trimmed) || trimmed.starts_with("[") {
-        return .None
-    }
-    try {
-        let p = std.text.split_once(trimmed, "=")?
-        .Some((p.before.trim(), p.after.trim()))
-    } catch {
-        NotFound { .. } => .None
-    }
-}
-
-priv fn parse_local_marker(line: str) -> Option<str> {
-    let trimmed = line.trim()
-    if trimmed.starts_with(WSU_LOCAL_PREFIX) {
-        let rest = trimmed[WSU_LOCAL_PREFIX.len()..trimmed.len()].trim()
-        return .Some(move rest)
-    }
-    .None
-}
-
-priv fn parse_original_marker(line: str) -> Option<(str, str)> {
-    let trimmed = line.trim()
-    if !trimmed.starts_with(WSU_ORIGINAL_PREFIX) {
-        return .None
-    }
-    let rest = trimmed[WSU_ORIGINAL_PREFIX.len()..trimmed.len()]
-    try {
-        let p = std.text.split_once(rest, "=")?
-        .Some((p.before.trim(), p.after.trim()))
-    } catch {
-        NotFound { .. } => .None
-    }
-}
-
-priv fn parse_remote_cell_marker(line: str) -> Option<(str, str)> {
-    let trimmed = line.trim()
-    if !trimmed.starts_with(WSU_REMOTE_CELL_PREFIX) {
-        return .None
-    }
-    let rest = trimmed[WSU_REMOTE_CELL_PREFIX.len()..trimmed.len()]
-    try {
-        let p = std.text.split_once(rest, "=")?
-        .Some((p.before.trim(), p.after.trim()))
-    } catch {
-        NotFound { .. } => .None
-    }
-}
-
-priv fn format_lines(lines: Vec<str>) -> str {
-    if lines.is_empty() {
-        return ""
-    }
-    let joined = std.text.join(lines, "\n")
-    "$joined\n"
+priv fn join_lines(lines: Vec<str>) -> str {
+    "${std.text.join(lines, "\n")}\n"
 }
