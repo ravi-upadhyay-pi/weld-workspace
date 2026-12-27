@@ -145,7 +145,7 @@ test "filesystem add creates buckroot and rename preserves custom cell name" {
         assert outcome.cell_name == "acme_core"
         assert outcome.created_root
         assert std.sys.Fs.exists(std.path.join(root, ".buckroot"))?
-        assert wsu.buck2.has_workspace_entry(root, "core-repo")
+        assert wsu.buck2.has_workspace_entry(root, "core-repo")?
 
         // Custom cell name is preserved on rename.
         std.sys.Fs.rename(pkg_dir, std.path.join(root, "acme-core-repo"))?
@@ -154,6 +154,6 @@ test "filesystem add creates buckroot and rename preserves custom cell name" {
         assert pkg_cfg.contains("acme_core = .")
 
         let _ = wsu.buck2.remove_from_workspace(root, "core-repo")?
-        assert !wsu.buck2.has_workspace_entry(root, "core-repo")
+        assert !wsu.buck2.has_workspace_entry(root, "core-repo")?
     }
 }

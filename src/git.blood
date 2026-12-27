@@ -1,14 +1,8 @@
 namespace wsu.git
 
-priv const SYMBOL_AHEAD: str = "A"
-priv const SYMBOL_BEHIND: str = "B"
-priv const SYMBOL_DIVERGED: str = "D"
-priv const SYMBOL_IN_SYNC: str = "S"
-priv const SYMBOL_NEW_BRANCH: str = "N"
-
-/// Push/pull sync state of a local branch relative to its remote tracking branch.
+/// State of a local branch relative to the branch of the same name on the remote.
 @derive(Copy, Eq, Show)
-pub enum PushState {
+priv enum PushState {
     UpToDate
     Ahead
     Behind
@@ -16,585 +10,279 @@ pub enum PushState {
     NoRemote
 }
 
-/// Aggregated Git and workspace-override status for a single repository.
-@derive(Eq, Show)
-pub struct RepoStatus {
-    pub name: str
-    pub branch_names: Vec<str>
-    pub branch_states: Vec<PushState>
-    pub active_branches: Vec<str>
-    pub uncommitted_count: u64
-    pub last_fetch_unix: Option<u64>
-    pub workspace_tags: Vec<str>
-    pub missing: bool
+priv struct Branch {
+    name: str
+    state: PushState
+    active: bool
 }
 
-priv struct OverrideInfo {
-    tags: Vec<str>
-    warn_if_missing: bool
+priv struct RepoStatus {
+    name: str
+    workspace_tags: Vec<str>
+    missing: bool = false
+    branches: Vec<Branch> = []
+    uncommitted_count: u64 = 0
+    last_fetch_unix: Option<u64> = .None
 }
 
-priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.exists(path)?
-    } catch {
-        std.sys.IoError { .. } => false
+/// A build-file entry that points a Bazel module or Buck2 cell at a local path.
+priv struct Override {
+    path: str
+    tag: str
+    managed: bool
+}
+
+priv struct Submodule {
+    name: str
+    path: str
+}
+
+/// Returns the root of the Git working tree that contains `exec.cwd`, if there is one.
+pub fn working_tree_root(exec: wsu.process.ExecEnv) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let .Some(root) = wsu.process.try_run(exec, "git", ["rev-parse", "--show-toplevel"]) else {
+        return .None
     }
+    .Some(root.trim())
 }
 
-/// Returns true when `exec.cwd` is inside a Git working tree.
-pub fn is_in_git_repo(
-    exec: wsu.process.ExecEnv,
-) -> bool needs { std.sys.Env, std.sys.Process } {
-    let args: Vec<str> = ["rev-parse", "--is-inside-work-tree"]
-    try {
-        let res = wsu.process.run_cmd(exec, "git", args, false)?
-        res.ok && res.stdout.trim() == "true"
-    } catch {
-        wsu.error.WsuError { .. } => false
-    }
-}
-
-/// Resolves the `.gitmodules` submodule name for a submodule at `path`.
-pub fn get_submodule_name(
+/// Returns the name `.gitmodules` gives the submodule at `path`, if there is one.
+pub fn submodule_name(
     exec: wsu.process.ExecEnv,
     path: str,
-) -> str needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
-    let entries = read_gitmodule_entries(exec)
-    let norm_target = wsu.bazel.normalize_rel_path(path)
-    for pair in entries {
-        if pair.1 == path || wsu.bazel.normalize_rel_path(pair.1) == norm_target {
-            return pair.0.clone()
+) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let target = wsu.workspace.normalize_rel_path(path)
+    for submodule in list_submodules(exec) {
+        if submodule.path == target {
+            return .Some(submodule.name.clone())
         }
     }
-    fail wsu.error.msg("Submodule not found for path: $path")
+    .None
 }
 
-/// Lists all submodule paths declared in `.gitmodules`.
-pub fn list_submodule_paths(
-    exec: wsu.process.ExecEnv,
-) -> Vec<str> needs { std.sys.Env, std.sys.Process } {
-    let out: Vec<str> = []
-    for pair in read_gitmodule_entries(exec) {
-        out.push(pair.1.clone())
+priv fn list_submodules(exec: wsu.process.ExecEnv) -> Vec<Submodule> needs { std.sys.Env, std.sys.Process } {
+    let args: Vec<str> = ["config", "--file", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"]
+    let submodules: Vec<Submodule> = []
+    for line in (wsu.process.try_run(exec, "git", args) ?? "").lines() {
+        // Each line is `submodule.<name>.path <path>`, and both can contain spaces.
+        let name_end = line.find(".path ") ?? continue
+        submodules.push(Submodule {
+            name: line["submodule.".len()..name_end].clone()
+            path: wsu.workspace.normalize_rel_path(line[(name_end + ".path ".len())..line.len()])
+        })
     }
-    out
+    submodules
 }
 
-priv fn read_gitmodule_entries(
-    exec: wsu.process.ExecEnv,
-) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Process } {
-    let args: Vec<str> = ["config", "--file", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"]
-    let res = try {
-        wsu.process.run_cmd(exec, "git", args, false)?
-    } catch {
-        wsu.error.WsuError { .. } => return []
-    }
-    if !res.ok {
-        return []
-    }
-    let out: Vec<(str, str)> = []
-    for line in res.stdout.lines() {
-        let trimmed = line.trim()
-        if trimmed.is_empty() {
-            continue
-        }
-        let parsed: Option<(str, str)> = try {
-            let p = std.text.split_once(trimmed, " ")?
-            .Some((p.before.trim(), p.after.trim()))
-        } catch {
-            NotFound { .. } => .None
-        }
-        if parsed is .Some(kv) {
-            let key = kv.0.clone()
-            let val = kv.1.clone()
-            let prefix = "submodule."
-            let suffix = ".path"
-            if key.starts_with(prefix) && key.ends_with(suffix) && key.len() > prefix.len() + suffix.len() {
-                let name = key[prefix.len()..(key.len() - suffix.len())].clone()
-                out.push((move name, move val))
-            }
-        }
-    }
-    out
-}
-
-/// Prints unified status for the workspace root and all checked-out repositories.
-pub fn status(
-    exec: wsu.process.ExecEnv,
-    remote: str,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
-    let text = status_text(exec, remote)?
-    if !text.is_empty() {
-        try {
-            std.sys.Stdio.write_out(text)?
-        } catch {
-            e => fail wsu.error.from_io("failed to write status output", e)
-        }
-    }
-}
-
-/// Renders unified workspace status text for the workspace root, submodules, and overrides.
+/// Renders the status of the workspace at `exec.cwd` and of every repository in it, one line each.
 pub fn status_text(
     exec: wsu.process.ExecEnv,
     remote: str,
 ) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
-    let target = if exec.cwd.is_empty() { "." } else { exec.cwd.clone() }
-    let root_path = try {
-        std.sys.Fs.resolve(target)?
-    } catch {
-        e => fail wsu.error.from_io("failed to resolve workspace root", e)
+    let statuses = collect_statuses(exec, remote)?
+    let name_width: u64 = 0
+    for status in statuses {
+        name_width = std.num.max(name_width, status.name.len())
     }
-    let root_exec = exec.with_cwd(root_path)
-    let override_index = collect_workspace_overrides(root_path)
-    let repos = find_git_repos_with_overrides(root_path, root_exec, override_index)
-    let statuses: Vec<RepoStatus> = []
-    for repo_path in repos {
-        let st = get_repo_status(repo_path, root_exec, remote)?
-        if strip_prefix_rel(root_path, repo_path) is .Some(rel) {
-            let key = wsu.bazel.normalize_rel_path(rel)
-            if override_index.get_view(key) is .Some(info) {
-                let tags: Vec<str> = []
-                for t in info.tags {
-                    tags.push(t.clone())
-                }
-                st = RepoStatus { workspace_tags: move tags, ..st }
-            }
-        }
-        statuses.push(move st)
-    }
-    let override_keys: Vec<str> = []
-    for k in override_index.keys_view() {
-        override_keys.push(k.clone())
-    }
-    override_keys.sort_by { a, b => std.text.cmp(a, b) }
-    for rel_path in override_keys {
-        if override_index.get_view(rel_path) is .Some(info) {
-            if info.warn_if_missing && !path_exists(std.path.join(root_path, rel_path)) {
-                let tags: Vec<str> = []
-                for t in info.tags {
-                    tags.push(t.clone())
-                }
-                statuses.push(RepoStatus {
-                    name: rel_path.clone()
-                    branch_names: []
-                    branch_states: []
-                    active_branches: []
-                    uncommitted_count: 0
-                    last_fetch_unix: .None
-                    workspace_tags: move tags
-                    missing: true
-                })
+    let now_unix = unix_seconds(std.sys.Clock.wall())
+    let text = std.text.Builder.new()
+    for group in 0..3 {
+        for status in statuses {
+            if attention_group(status) == group {
+                text.push_line(format_status(status, name_width, now_unix))
             }
         }
     }
-    let max_name_len: u64 = 0
-    for st in statuses {
-        if st.name.len() > max_name_len {
-            max_name_len = st.name.len()
-        }
-    }
-    let now_unix = current_unix_secs()
-    let b = std.text.Builder.new()
-    for st in statuses {
-        if st.missing || st.uncommitted_count > 0 {
-            b.push_line(format_repo_line(st, max_name_len, now_unix))
-        }
-    }
-    for st in statuses {
-        if !st.missing && st.uncommitted_count == 0 && has_out_of_sync_branch(st) {
-            b.push_line(format_repo_line(st, max_name_len, now_unix))
-        }
-    }
-    for st in statuses {
-        if !st.missing && st.uncommitted_count == 0 && !has_out_of_sync_branch(st) {
-            b.push_line(format_repo_line(st, max_name_len, now_unix))
-        }
-    }
-    b.finish()
+    text.finish()
 }
 
-priv fn collect_workspace_overrides(root_path: str) -> Map<str, OverrideInfo> needs { std.sys.Fs } {
-    let index: Map<str, OverrideInfo> = Map.new()
-    for entry in wsu.bazel.workspace_overrides(root_path) {
-        let key = wsu.bazel.normalize_rel_path(entry.path)
-        let tag = "bazel:${entry.module_name}"
-        add_override_tag(mut index, move key, move tag, true)
+priv fn collect_statuses(
+    exec: wsu.process.ExecEnv,
+    remote: str,
+) -> Vec<RepoStatus> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    let submodules = list_submodules(exec)
+    let overrides = list_overrides(exec.cwd)?
+    let paths: Vec<str> = []
+    for submodule in submodules {
+        paths.push(submodule.path.clone())
     }
-    for entry in wsu.buck2.workspace_overrides(root_path) {
-        let key = wsu.bazel.normalize_rel_path(entry.path)
-        let tag = "buck2:${entry.cell_name}"
-        add_override_tag(mut index, move key, move tag, entry.managed)
+    for entry in overrides {
+        paths.push(entry.path.clone())
     }
-    index
-}
-
-priv fn add_override_tag(
-    mut index: Map<str, OverrideInfo>,
-    move key: str,
-    move tag: str,
-    warn_if_missing: bool,
-) {
-    let tags: Vec<str> = []
-    let warn = warn_if_missing
-    if index.get_view(key) is .Some(existing) {
-        for t in existing.tags {
-            tags.push(t.clone())
-        }
-        if existing.warn_if_missing {
-            warn = true
-        }
-    }
-    tags.push(move tag)
-    index.insert(move key, OverrideInfo { tags: move tags, warn_if_missing: warn })
-}
-
-priv fn find_git_repos_with_overrides(
-    root_path: str,
-    root_exec: wsu.process.ExecEnv,
-    override_index: Map<str, OverrideInfo>,
-) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let repos: Vec<str> = [root_path.clone()]
+    let statuses: Vec<RepoStatus> = [repo_status(exec, remote, [])?]
     let seen: Set<str> = Set.new()
-    let _ = seen.insert(root_path.clone())
-    for sub_path in list_submodule_paths(root_exec) {
-        let full = std.path.join(root_path, sub_path)
-        if path_exists(std.path.join(full, ".git")) {
-            let canon = try {
-                std.sys.Fs.resolve(full)?
-            } catch {
-                std.sys.IoError { .. } => full.clone()
-            }
-            if seen.insert(canon.clone()) {
-                repos.push(move canon)
+    let _ = seen.insert(".")
+    for path in paths {
+        if !seen.insert(path.clone()) {
+            continue
+        }
+        let tags: Vec<str> = []
+        let is_expected = submodules.any({ submodule => submodule.path == path })
+        let directory = exec.path(path)
+        for entry in overrides {
+            if entry.path == path {
+                tags.push(entry.tag.clone())
+                is_expected = is_expected || (entry.managed && !wsu.workspace.path_exists(directory))
             }
         }
-    }
-    let keys: Vec<str> = []
-    for k in override_index.keys_view() {
-        keys.push(k.clone())
-    }
-    keys.sort_by { a, b => std.text.cmp(a, b) }
-    for rel_path in keys {
-        let full = std.path.join(root_path, rel_path)
-        if path_exists(std.path.join(full, ".git")) {
-            let canon = try {
-                std.sys.Fs.resolve(full)?
-            } catch {
-                std.sys.IoError { .. } => full.clone()
-            }
-            if seen.insert(canon.clone()) {
-                repos.push(move canon)
-            }
+        if wsu.workspace.path_exists(std.path.join(directory, ".git")) {
+            statuses.push(repo_status(exec.with_cwd(directory), remote, move tags)?)
+        } else if is_expected {
+            statuses.push(RepoStatus { name: path.clone(), workspace_tags: move tags, missing: true })
         }
     }
-    repos
+    statuses
 }
 
-priv fn get_repo_status(
-    repo_path: str,
-    base_exec: wsu.process.ExecEnv,
+priv fn list_overrides(root: str) -> Vec<Override> needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let overrides: Vec<Override> = []
+    for entry in wsu.bazel.workspace_overrides(root)? {
+        overrides.push(Override {
+            path: wsu.workspace.normalize_rel_path(entry.path)
+            tag: "bazel:${entry.module_name}"
+            managed: true
+        })
+    }
+    for entry in wsu.buck2.workspace_overrides(root)? {
+        overrides.push(Override {
+            path: wsu.workspace.normalize_rel_path(entry.path)
+            tag: "buck2:${entry.cell_name}"
+            managed: entry.managed
+        })
+    }
+    overrides
+}
+
+priv fn repo_status(
+    repo: wsu.process.ExecEnv,
     remote: str,
+    move workspace_tags: Vec<str>,
 ) -> RepoStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
-    let repo_exec = base_exec.with_cwd(repo_path)
-    let branches = list_local_branches(repo_exec)?
-    let branch_names: Vec<str> = []
-    let branch_states: Vec<PushState> = []
-    for branch in branches {
-        let state = get_branch_status(repo_exec, branch, remote)?
-        branch_names.push(branch.clone())
-        branch_states.push(state)
-    }
-    let active_branches = get_active_branches(repo_exec)
-    for active in active_branches {
-        if !vec_contains_str(branch_names, active) && !active.starts_with("HEAD(") {
-            if try_get_branch_status(repo_exec, active, remote) is .Some(st) {
-                branch_names.push(active.clone())
-                branch_states.push(st)
-            }
-        }
-    }
-    let uncommitted_count = count_uncommitted(repo_exec)?
-    let name = std.path.file_name(repo_path) ?? repo_path.clone()
-    let last_fetch_unix = last_fetch_time(repo_path, repo_exec)
     RepoStatus {
-        name: move name
-        branch_names: move branch_names
-        branch_states: move branch_states
-        active_branches: move active_branches
-        uncommitted_count
-        last_fetch_unix
-        workspace_tags: []
-        missing: false
+        name: std.path.file_name(repo.cwd) ?? repo.cwd.clone()
+        workspace_tags: move workspace_tags
+        branches: list_branches(repo, remote)?
+        uncommitted_count: wsu.process.run(repo, "git", ["status", "--porcelain"])?.lines().len()
+        last_fetch_unix: last_fetch_time(repo)
     }
 }
 
-priv fn list_local_branches(
-    repo_exec: wsu.process.ExecEnv,
-) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
-    let args: Vec<str> = ["for-each-ref", "--format=%(refname:short)", "refs/heads"]
-    let res = wsu.process.run_checked(repo_exec, "git", args, false)?
-    let out: Vec<str> = []
-    for line in res.stdout.lines() {
-        let trimmed = line.trim()
-        if !trimmed.is_empty() {
-            out.push(move trimmed)
-        }
-    }
-    out
-}
-
-priv fn get_active_branches(
-    repo_exec: wsu.process.ExecEnv,
-) -> Vec<str> needs { std.sys.Env, std.sys.Process } {
-    let sym_args: Vec<str> = ["symbolic-ref", "--quiet", "--short", "HEAD"]
-    if try_run_ok(repo_exec, "git", move sym_args) is .Some(out) {
-        let name = out.trim()
-        if !name.is_empty() {
-            return [move name]
-        }
-    }
-    let rev_args: Vec<str> = ["rev-parse", "--short=7", "HEAD"]
-    if try_run_ok(repo_exec, "git", move rev_args) is .Some(out) {
-        let sha = out.trim()
-        if !sha.is_empty() {
-            return ["HEAD($sha)"]
-        }
-    }
-    []
-}
-
-priv fn try_get_branch_status(
-    repo_exec: wsu.process.ExecEnv,
-    branch_name: str,
+/// Lists local branches, then the checked-out branch or commit if it is not one of them.
+priv fn list_branches(
+    repo: wsu.process.ExecEnv,
     remote: str,
-) -> Option<PushState> needs { std.sys.Env, std.sys.Process } {
-    try {
-        .Some(get_branch_status(repo_exec, branch_name, remote)?)
-    } catch {
-        wsu.error.WsuError { .. } => .None
+) -> Vec<Branch> needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+    let head = (wsu.process.try_run(repo, "git", ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? "").trim()
+    let branches: Vec<Branch> = []
+    for name in wsu.process.run(repo, "git", ["for-each-ref", "--format=%(refname:short)", "refs/heads"])?.lines() {
+        branches.push(Branch { name: name.clone(), state: push_state(repo, name, remote), active: name == head })
     }
+    if head.is_empty() {
+        let commit = wsu.process.run(repo, "git", ["rev-parse", "--short=7", "HEAD"])?.trim()
+        branches.push(Branch { name: "HEAD($commit)", state: .UpToDate, active: true })
+    } else if !branches.any({ branch => branch.active }) {
+        // The branch exists only by name until its first commit.
+        branches.push(Branch { name: move head, state: .NoRemote, active: true })
+    }
+    branches
 }
 
-priv fn get_branch_status(
-    repo_exec: wsu.process.ExecEnv,
-    branch_name: str,
+priv fn push_state(
+    repo: wsu.process.ExecEnv,
+    branch: str,
     remote: str,
-) -> PushState needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
-    let remote_ref = "refs/remotes/$remote/$branch_name"
-    let verify_args: Vec<str> = ["rev-parse", "--verify", "--quiet", remote_ref.clone()]
-    let verify_res = wsu.process.run_cmd(repo_exec, "git", verify_args, false)?
-    if !verify_res.ok {
-        return PushState.NoRemote
+) -> PushState needs { std.sys.Env, std.sys.Process } {
+    let range = "refs/heads/$branch...refs/remotes/$remote/$branch"
+    let .Some(counts) = wsu.process.try_run(repo, "git", ["rev-list", "--left-right", "--count", move range]) else {
+        return .NoRemote
     }
-    let range = "refs/heads/$branch_name...$remote_ref"
-    let count_args: Vec<str> = ["rev-list", "--left-right", "--count", move range]
-    let count_res = wsu.process.run_checked(repo_exec, "git", count_args, false)?
-    let trimmed = count_res.stdout.trim()
-    let (ahead, behind) = parse_ahead_behind(trimmed)
-    if ahead > 0 && behind > 0 {
-        PushState.Diverged
-    } else if ahead > 0 {
-        PushState.Ahead
-    } else if behind > 0 {
-        PushState.Behind
+    let ahead_behind = std.text.split_whitespace(counts)
+    let is_ahead = ahead_behind[0] != "0"
+    let is_behind = ahead_behind[1] != "0"
+    if is_ahead && is_behind {
+        .Diverged
+    } else if is_ahead {
+        .Ahead
+    } else if is_behind {
+        .Behind
     } else {
-        PushState.UpToDate
+        .UpToDate
     }
-}
-
-priv fn parse_ahead_behind(text: str) -> (u64, u64) {
-    let parts = std.text.split_whitespace(text)
-    if parts.len() < 2 {
-        return (0, 0)
-    }
-    let ahead = std.text.parse_u64(parts[0]) ?? 0
-    let behind = std.text.parse_u64(parts[1]) ?? 0
-    (ahead, behind)
-}
-
-priv fn count_uncommitted(
-    repo_exec: wsu.process.ExecEnv,
-) -> u64 needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
-    let args: Vec<str> = ["status", "--porcelain"]
-    let res = wsu.process.run_checked(repo_exec, "git", args, false)?
-    let count: u64 = 0
-    for line in res.stdout.lines() {
-        if !line.trim().is_empty() {
-            count += 1
-        }
-    }
-    count
 }
 
 priv fn last_fetch_time(
-    repo_path: str,
-    repo_exec: wsu.process.ExecEnv,
+    repo: wsu.process.ExecEnv,
 ) -> Option<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let args: Vec<str> = ["rev-parse", "--git-dir"]
-    let .Some(raw_dir) = try_run_ok(repo_exec, "git", move args) else {
+    let .Some(fetch_head) = wsu.process.try_run(repo, "git", ["rev-parse", "--git-path", "FETCH_HEAD"]) else {
         return .None
     }
-    let trimmed = raw_dir.trim()
-    if trimmed.is_empty() {
-        return .None
-    }
-    let git_dir = std.path.join(repo_path, trimmed)
-    let fetch_head = std.path.join(git_dir, "FETCH_HEAD")
     try {
-        let st = std.sys.Fs.stat(fetch_head)?
-        if st.modified.ns > 0 {
-            let secs = st.modified.ns / 1_000_000_000
-            return .Some(secs.to_u64())
-        }
-        .None
+        .Some(unix_seconds(std.sys.Fs.stat(repo.path(fetch_head.trim()))?.modified))
     } catch {
         std.sys.IoError { .. } => .None
     }
 }
 
-priv fn try_run_ok(
-    exec: wsu.process.ExecEnv,
-    program: str,
-    move args: Vec<str>,
-) -> Option<str> needs { std.sys.Env, std.sys.Process } {
-    try {
-        let res = wsu.process.run_cmd(exec, program, args, false)?
-        if res.ok { .Some(res.stdout.clone()) } else { .None }
-    } catch {
-        wsu.error.WsuError { .. } => .None
+priv fn unix_seconds(time: std.time.Timestamp) -> u64 {
+    (std.num.max(time.ns, 0) / 1_000_000_000).to_u64()
+}
+
+priv fn is_synced(status: RepoStatus) -> bool {
+    status.branches.all({ branch => branch.state == PushState.UpToDate })
+}
+
+/// Orders output: 0 for missing or uncommitted work, 1 for unsynced branches, 2 for everything else.
+priv fn attention_group(status: RepoStatus) -> u64 {
+    if status.missing || status.uncommitted_count > 0 {
+        0
+    } else if !is_synced(status) {
+        1
+    } else {
+        2
     }
 }
 
-priv fn current_unix_secs() -> u64 needs { std.sys.Clock } {
-    let ts = std.sys.Clock.wall()
-    if ts.ns <= 0 {
-        return 0
-    }
-    (ts.ns / 1_000_000_000).to_u64()
-}
-
-priv fn has_out_of_sync_branch(status: RepoStatus) -> bool {
-    for st in status.branch_states {
-        if !(st is .UpToDate) {
-            return true
-        }
-    }
-    false
-}
-
-/// Formats one line of `wsu status` output.
-pub fn format_repo_line(status: RepoStatus, max_name_len: u64, now_unix: u64) -> str {
+priv fn format_status(status: RepoStatus, name_width: u64, now_unix: u64) -> str {
     let details: Vec<str> = []
     if status.missing {
         details.push("missing")
-    } else {
-        if status.uncommitted_count > 0 {
-            details.push("${status.uncommitted_count} files")
-        }
-        let branch_indicators = format_branch_indicators(
-            status.branch_names,
-            status.branch_states,
-            status.active_branches,
-        )
-        if !branch_indicators.is_empty() {
-            details.push(move branch_indicators)
-        }
-        if status.uncommitted_count == 0 && !has_out_of_sync_branch(status) {
-            let clean_detail = match status.last_fetch_unix {
-                .Some(fetch_unix) => "$SYMBOL_IN_SYNC ${format_fetch_age(fetch_unix, now_unix)}"
-                .None => SYMBOL_IN_SYNC
-            }
-            details.push(move clean_detail)
-        }
     }
-    let b = std.text.Builder.new()
-    b.push_str(status.name)
-    if max_name_len > status.name.len() {
-        for _ in 0..(max_name_len - status.name.len()) {
-            b.push_byte(' ')
-        }
+    if status.uncommitted_count > 0 {
+        details.push("${status.uncommitted_count} files")
     }
-    b.push_str("  ")
-    b.push_str(std.text.join(details, ", "))
-    if !status.workspace_tags.is_empty() {
-        b.push_str("  [")
-        b.push_str(std.text.join(status.workspace_tags, ", "))
-        b.push_str("]")
-    }
-    b.finish()
-}
-
-/// Formats elapsed time since `fetch_unix` relative to `now_unix`.
-pub fn format_fetch_age(fetch_unix: u64, now_unix: u64) -> str {
-    let secs = if now_unix > fetch_unix { now_unix - fetch_unix } else { 0 }
-    let days = secs / 86_400
-    if days >= 1 {
-        return "${days}d"
-    }
-    let hours = secs / 3_600
-    if hours >= 1 {
-        return "${hours}h"
-    }
-    let minutes = secs / 60
-    if minutes >= 1 {
-        return "${minutes}m"
-    }
-    "now"
-}
-
-priv fn format_branch_indicators(
-    branch_names: Vec<str>,
-    branch_states: Vec<PushState>,
-    active_branches: Vec<str>,
-) -> str {
-    let order: Vec<u64> = []
-    for i in 0..branch_names.len() {
-        order.push(i)
-    }
-    order.sort_by { a, b => std.text.cmp(branch_names[a], branch_names[b]) }
-    let indicators: Vec<str> = []
-    for idx in order {
-        let branch = branch_names[idx].clone()
-        let state = branch_states[idx]
-        let is_active = vec_contains_str(active_branches, branch)
-        let display = if is_active { "*$branch" } else { branch.clone() }
-        match state {
+    for branch in status.branches {
+        let marker = if branch.active { "*" } else { "" }
+        match branch.state {
+            .Ahead => details.push("A $marker${branch.name}")
+            .Behind => details.push("B $marker${branch.name}")
+            .Diverged => details.push("D $marker${branch.name}")
+            .NoRemote => details.push("N $marker${branch.name}")
             .UpToDate => {
-                if is_active {
-                    indicators.push(move display)
+                if branch.active {
+                    details.push("*${branch.name}")
                 }
             }
-            .Ahead => indicators.push("$SYMBOL_AHEAD $display")
-            .Behind => indicators.push("$SYMBOL_BEHIND $display")
-            .Diverged => indicators.push("$SYMBOL_DIVERGED $display")
-            .NoRemote => indicators.push("$SYMBOL_NEW_BRANCH $display")
         }
     }
-    for active in active_branches {
-        if !vec_contains_str(branch_names, active) {
-            indicators.push("*$active")
-        }
+    if attention_group(status) == 2 {
+        details.push(match status.last_fetch_unix {
+            .Some(fetch_unix) => "S ${format_age(fetch_unix, now_unix)}"
+            .None => "S"
+        })
     }
-    std.text.join(indicators, ", ")
+    let padding = " ".repeat(name_width - status.name.len())
+    let tags = if status.workspace_tags.is_empty() { "" } else { "  [${std.text.join(status.workspace_tags, ", ")}]" }
+    "${status.name}$padding  ${std.text.join(details, ", ")}$tags"
 }
 
-priv fn strip_prefix_rel(root: str, full: str) -> Option<str> {
-    if full == root {
-        return .None
+priv fn format_age(then_unix: u64, now_unix: u64) -> str {
+    let seconds = now_unix - std.num.min(then_unix, now_unix)
+    if seconds >= 86_400 {
+        "${seconds / 86_400}d"
+    } else if seconds >= 3_600 {
+        "${seconds / 3_600}h"
+    } else if seconds >= 60 {
+        "${seconds / 60}m"
+    } else {
+        "now"
     }
-    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
-    if full.starts_with(prefix) {
-        return .Some(full[prefix.len()..full.len()].clone())
-    }
-    .None
-}
-
-priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
-    for x in xs {
-        if x == target {
-            return true
-        }
-    }
-    false
 }

@@ -113,10 +113,10 @@ test "sanitize_module_name and normalize_rel_path handle edge cases" {
     assert wsu.bazel.sanitize_module_name("123-bad!") == "bad"
     assert wsu.bazel.sanitize_module_name("___") == "workspace"
 
-    assert wsu.bazel.normalize_rel_path("./foo/") == "foo"
-    assert wsu.bazel.normalize_rel_path("././a/b//") == "a/b"
-    assert wsu.bazel.normalize_rel_path(".") == "."
-    assert wsu.bazel.normalize_rel_path("  pkg  ") == "pkg"
+    assert wsu.workspace.normalize_rel_path("./foo/") == "foo"
+    assert wsu.workspace.normalize_rel_path("././a/b//") == "a/b"
+    assert wsu.workspace.normalize_rel_path(".") == "."
+    assert wsu.workspace.normalize_rel_path("  pkg  ") == "pkg"
 }
 
 test "filesystem add rename and remove preserve custom module names" {
@@ -134,7 +134,7 @@ test "filesystem add rename and remove preserve custom module names" {
         let outcome = wsu.bazel.add_to_workspace(root, "core-repo")?
         assert outcome.module_name == "acme_core"
         assert outcome.created_root
-        assert wsu.bazel.has_workspace_entry(root, "core-repo")
+        assert wsu.bazel.has_workspace_entry(root, "core-repo")?
 
         // Renaming directory preserves custom module name `acme_core`.
         std.sys.Fs.rename(pkg_dir, std.path.join(root, "acme-core-repo"))?
@@ -143,6 +143,6 @@ test "filesystem add rename and remove preserve custom module names" {
         assert renamed_pkg.contains("name = \"acme_core\"")
 
         let _ = wsu.bazel.remove_from_workspace(root, "core-repo")?
-        assert !wsu.bazel.has_workspace_entry(root, "core-repo")
+        assert !wsu.bazel.has_workspace_entry(root, "core-repo")?
     }
 }

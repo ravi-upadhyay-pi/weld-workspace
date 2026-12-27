@@ -25,21 +25,6 @@ pub struct AddOutcome {
     pub created_root: bool
 }
 
-priv fn join_root(root: str, rel: str) -> str {
-    if root.is_empty() {
-        return rel.clone()
-    }
-    std.path.join(root, rel)
-}
-
-priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.exists(path)?
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
 priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
         .Some(std.sys.Fs.read_text(path)?)
@@ -48,45 +33,28 @@ priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-priv fn read_text_checked(path: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { kind, path: p } => fail wsu.error.msg("failed to read '$p': ${kind.message()}")
-        std.Malformed { .. } => fail wsu.error.msg("invalid UTF-8 in '$path'")
-    }
-}
-
-priv fn write_text_checked(path: str, text: str) needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    try {
-        std.sys.write_text(path, text)?
-    } catch {
-        e => fail wsu.error.from_io("failed to write '$path'", e)
-    }
-}
-
 /// Returns true when `<root>/<repo_name>` contains `.buckconfig`, `.buckroot`, `BUCK`, or `BUCK.v2`.
 pub fn is_repo(root: str, repo_name: str) -> bool needs { std.sys.Fs } {
-    let base = join_root(root, repo_name)
-    path_exists(std.path.join(base, BUCKCONFIG))
-        || path_exists(std.path.join(base, BUCKROOT))
-        || path_exists(std.path.join(base, "BUCK"))
-        || path_exists(std.path.join(base, "BUCK.v2"))
+    let base = std.path.join(root, repo_name)
+    wsu.workspace.path_exists(std.path.join(base, BUCKCONFIG))
+        || wsu.workspace.path_exists(std.path.join(base, BUCKROOT))
+        || wsu.workspace.path_exists(std.path.join(base, "BUCK"))
+        || wsu.workspace.path_exists(std.path.join(base, "BUCK.v2"))
 }
 
 /// Returns local cell overrides configured in `<root>/.buckconfig`.
-pub fn workspace_overrides(root: str) -> Vec<Buck2Override> needs { std.sys.Fs } {
-    let .Some(content) = read_text_opt(join_root(root, BUCKCONFIG)) else {
-        return []
-    }
-    parse_workspace_overrides(content)
+pub fn workspace_overrides(root: str) -> Vec<Buck2Override> needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    parse_workspace_overrides(wsu.workspace.read_text_or_empty(std.path.join(root, BUCKCONFIG))?)
 }
 
 /// Returns true when `<root>/.buckconfig` has a cell entry pointing to `repo_name`.
-pub fn has_workspace_entry(root: str, repo_name: str) -> bool needs { std.sys.Fs } {
-    let target = wsu.bazel.normalize_rel_path(repo_name)
-    for entry in workspace_overrides(root) {
-        if wsu.bazel.normalize_rel_path(entry.path) == target {
+pub fn has_workspace_entry(
+    root: str,
+    repo_name: str,
+) -> bool needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let target = wsu.workspace.normalize_rel_path(repo_name)
+    for entry in workspace_overrides(root)? {
+        if wsu.workspace.normalize_rel_path(entry.path) == target {
             return true
         }
     }
@@ -102,15 +70,15 @@ pub fn add_to_workspace(
         fail wsu.error.msg("Package '$repo_name' does not have Buck2 configuration files")
     }
     let cell_name = read_package_cell_name(root, repo_name)
-    let root_cfg = join_root(root, BUCKCONFIG)
-    let workspace_missing = !path_exists(root_cfg)
+    let root_cfg = std.path.join(root, BUCKCONFIG)
+    let workspace_missing = !wsu.workspace.path_exists(root_cfg)
     let content = read_or_init_workspace_buckconfig(root)?
     let updated = add_override_to_content(content, cell_name, repo_name)
-    write_text_checked(root_cfg, updated)?
+    wsu.workspace.write_text(root_cfg, updated)?
     if workspace_missing {
-        let root_marker = join_root(root, BUCKROOT)
-        if !path_exists(root_marker) {
-            write_text_checked(root_marker, "")?
+        let root_marker = std.path.join(root, BUCKROOT)
+        if !wsu.workspace.path_exists(root_marker) {
+            wsu.workspace.write_text(root_marker, "")?
         }
     }
     AddOutcome { cell_name: move cell_name, created_root: workspace_missing }
@@ -121,12 +89,12 @@ pub fn remove_from_workspace(
     root: str,
     repo_name: str,
 ) -> bool needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let root_cfg = join_root(root, BUCKCONFIG)
-    if !path_exists(root_cfg) {
+    let root_cfg = std.path.join(root, BUCKCONFIG)
+    if !wsu.workspace.path_exists(root_cfg) {
         return false
     }
     let target_cells: Set<str> = Set.new()
-    let pkg_dir = join_root(root, repo_name)
+    let pkg_dir = std.path.join(root, repo_name)
     if read_text_opt(std.path.join(pkg_dir, BUCKCONFIG)) is .Some(pkg_content) {
         if parse_self_cell_name(pkg_content) is .Some(cell) {
             let _ = target_cells.insert(move cell)
@@ -137,9 +105,9 @@ pub fn remove_from_workspace(
             let _ = target_cells.insert(sanitize_cell_name(meta.name))
         }
     }
-    let content = read_text_checked(root_cfg)?
+    let content = wsu.workspace.read_text(root_cfg)?
     let updated = remove_override_from_content(content, repo_name, target_cells)
-    write_text_checked(root_cfg, updated)?
+    wsu.workspace.write_text(root_cfg, updated)?
     true
 }
 
@@ -148,13 +116,13 @@ pub fn set_package_name(
     root: str,
     package_name: str,
 ) needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let cfg_path = std.path.join(join_root(root, package_name), BUCKCONFIG)
-    if !path_exists(cfg_path) {
+    let cfg_path = std.path.join(std.path.join(root, package_name), BUCKCONFIG)
+    if !wsu.workspace.path_exists(cfg_path) {
         return
     }
-    let content = read_text_checked(cfg_path)?
+    let content = wsu.workspace.read_text(cfg_path)?
     let updated = rename_self_cell_in_content(content, sanitize_cell_name(package_name))
-    write_text_checked(cfg_path, updated)?
+    wsu.workspace.write_text(cfg_path, updated)?
 }
 
 /// Renames the self-referential cell in `<root>/<new_name>/.buckconfig` only if it matched `old_name`.
@@ -163,11 +131,11 @@ pub fn rename_package(
     old_name: str,
     new_name: str,
 ) needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let cfg_path = std.path.join(join_root(root, new_name), BUCKCONFIG)
-    if !path_exists(cfg_path) {
+    let cfg_path = std.path.join(std.path.join(root, new_name), BUCKCONFIG)
+    if !wsu.workspace.path_exists(cfg_path) {
         return
     }
-    let content = read_text_checked(cfg_path)?
+    let content = wsu.workspace.read_text(cfg_path)?
     if parse_self_cell_name(content) is .Some(cell) {
         if cell == old_name || cell == sanitize_cell_name(old_name) {
             set_package_name(root, new_name)?
@@ -176,11 +144,11 @@ pub fn rename_package(
 }
 
 priv fn read_or_init_workspace_buckconfig(root: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let root_cfg = join_root(root, BUCKCONFIG)
-    if !path_exists(root_cfg) {
+    let root_cfg = std.path.join(root, BUCKCONFIG)
+    if !wsu.workspace.path_exists(root_cfg) {
         return default_workspace_buckconfig()
     }
-    let content = read_text_checked(root_cfg)?
+    let content = wsu.workspace.read_text(root_cfg)?
     if content.trim().is_empty() {
         return default_workspace_buckconfig()
     }
@@ -193,35 +161,11 @@ priv fn default_workspace_buckconfig() -> str {
 
 /// Normalizes a name into a valid Buck2 cell identifier matching `[a-z][a-z0-9_]*`.
 pub fn sanitize_cell_name(raw: str) -> str {
-    let cleaned = std.text.Builder.with_capacity(raw.len())
-    for i in 0..raw.len() {
-        let b = std.text.ascii_lower(raw.byte(i))
-        if b < 128 && (std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_') {
-            cleaned.push_byte(b)
-        } else {
-            cleaned.push_byte('_')
-        }
-    }
-    let s = cleaned.finish()
-    let start: u64 = 0
-    while start < s.len() && !std.text.is_ascii_lower(s.byte(start)) {
-        start += 1
-    }
-    let end = s.len()
-    while end > start
-        && !std.text.is_ascii_lower(s.byte(end - 1))
-        && !std.text.is_ascii_digit(s.byte(end - 1))
-    {
-        end -= 1
-    }
-    if start >= end {
-        return "cell"
-    }
-    s[start..end].clone()
+    wsu.workspace.sanitize_name(raw, "_", "cell")
 }
 
 priv fn read_package_cell_name(root: str, repo_name: str) -> str needs { std.sys.Fs } {
-    let pkg_dir = join_root(root, repo_name)
+    let pkg_dir = std.path.join(root, repo_name)
     if read_text_opt(std.path.join(pkg_dir, BUCKCONFIG)) is .Some(content) {
         if parse_self_cell_name(content) is .Some(cell) {
             return cell
@@ -246,7 +190,7 @@ pub fn parse_self_cell_name(content: str) -> Option<str> {
         }
         if is_repo_section(section) {
             if parse_key_value(line) is .Some(pair) {
-                if pair.0 != "root" && wsu.bazel.normalize_rel_path(pair.1) == "." {
+                if pair.0 != "root" && wsu.workspace.normalize_rel_path(pair.1) == "." {
                     return .Some(sanitize_cell_name(pair.0))
                 }
             }
@@ -274,7 +218,7 @@ pub fn rename_self_cell_in_content(content: str, new_cell: str) -> str {
         }
         if is_repo_section(section) {
             if parse_key_value(line) is .Some(pair) {
-                if pair.0 != "root" && wsu.bazel.normalize_rel_path(pair.1) == "." {
+                if pair.0 != "root" && wsu.workspace.normalize_rel_path(pair.1) == "." {
                     out.push("$clean_cell = .")
                     continue
                 }
@@ -318,7 +262,7 @@ pub fn parse_workspace_overrides(content: str) -> Vec<Buck2Override> {
             }
             pending_managed_cell = .None
             if pair.0 == "root"
-                || wsu.bazel.normalize_rel_path(pair.1) == "."
+                || wsu.workspace.normalize_rel_path(pair.1) == "."
                 || external_cells.contains(pair.0)
             {
                 continue
@@ -380,13 +324,13 @@ pub fn remove_override_from_content(
     repo_name: str,
     known_cells: Set<str>,
 ) -> str {
-    let norm_repo = wsu.bazel.normalize_rel_path(repo_name)
+    let norm_repo = wsu.workspace.normalize_rel_path(repo_name)
     let target_cells: Set<str> = Set.new()
     for c in known_cells.items_view() {
         let _ = target_cells.insert(c.clone())
     }
     for entry in parse_workspace_overrides(content) {
-        if wsu.bazel.normalize_rel_path(entry.path) == norm_repo {
+        if wsu.workspace.normalize_rel_path(entry.path) == norm_repo {
             let _ = target_cells.insert(entry.cell_name.clone())
         }
     }
@@ -460,8 +404,8 @@ priv fn upsert_repo_entry(content: str, target: RepoEntryTarget) -> str {
                         false
                     }
                     if !has_original
-                        && wsu.bazel.normalize_rel_path(pair.1)
-                            != wsu.bazel.normalize_rel_path(repo_name)
+                        && wsu.workspace.normalize_rel_path(pair.1)
+                            != wsu.workspace.normalize_rel_path(repo_name)
                     {
                         out.push("$WSU_ORIGINAL_PREFIX$cell_name = ${pair.1}")
                     }
@@ -566,7 +510,7 @@ priv fn restore_or_remove_repo_entry(
             }
             if parse_key_value(line) is .Some(pair) {
                 if target_cells.contains(pair.0)
-                    || wsu.bazel.normalize_rel_path(pair.1) == norm_repo
+                    || wsu.workspace.normalize_rel_path(pair.1) == norm_repo
                 {
                     continue
                 }

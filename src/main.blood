@@ -27,5 +27,5 @@ pub fn run(
 /// Binary entry point for `wsu`.
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let args = std.os.args()
-    run(wsu.process.ExecEnv.default(), args)
+    run(wsu.process.ExecEnv { cwd: "" }, args)
 }
