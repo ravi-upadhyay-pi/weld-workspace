@@ -1,0 +1,587 @@
+namespace wsu.integration_tests
+
+priv struct CapturedOutput {
+    stdout: str
+    stderr: str
+}
+
+/// Builds an isolated `ExecEnv` with deterministic Git config and author metadata.
+priv fn test_exec(workdir: str) -> wsu.process.ExecEnv {
+    wsu.process.ExecEnv {
+        cwd: workdir.clone()
+        extra_env: [
+            wsu.process.EnvVar { key: "GIT_CONFIG_NOSYSTEM", value: "1" }
+            wsu.process.EnvVar { key: "GIT_CONFIG_GLOBAL", value: "/dev/null" }
+            wsu.process.EnvVar { key: "GIT_AUTHOR_NAME", value: "wsu-test" }
+            wsu.process.EnvVar { key: "GIT_AUTHOR_EMAIL", value: "wsu-test@example.com" }
+            wsu.process.EnvVar { key: "GIT_COMMITTER_NAME", value: "wsu-test" }
+            wsu.process.EnvVar { key: "GIT_COMMITTER_EMAIL", value: "wsu-test@example.com" }
+        ]
+    }
+}
+
+/// Runs `wsu` in-process under `workdir` with Blood's `Stdio.Capture` handler, failing the test on `WsuError`.
+priv fn run_wsu_capture(
+    workdir: str,
+    args: Vec<str>,
+) -> CapturedOutput needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { cli.Usage, std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let cmd = wsu.cli.parse_args(args)?
+        try {
+            wsu.ops.execute(test_exec(workdir), cmd)?
+        } catch {
+            wsu.error.WsuError { message } => {
+                std.r#test.fail_msg("run_wsu_ok failed: $message")
+                return CapturedOutput { stdout: "", stderr: "" }
+            }
+        }
+        CapturedOutput {
+            stdout: std.sys.Stdio.Capture.stdout_text()?
+            stderr: std.sys.Stdio.Capture.stderr_text()?
+        }
+    }
+}
+
+priv fn run_wsu_ok(
+    workdir: str,
+    args: Vec<str>,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { cli.Usage, std.Malformed } {
+    run_wsu_capture(workdir, args)?.stdout
+}
+
+/// Runs `wsu` expecting a `WsuError` and returns its error message (or "" if the command unexpectedly succeeded).
+priv fn run_wsu_err(
+    workdir: str,
+    args: Vec<str>,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { cli.Usage } {
+    provide { std.sys.Stdio.Capture } {
+        let cmd = wsu.cli.parse_args(args)?
+        try {
+            wsu.ops.execute(test_exec(workdir), cmd)?
+            ""
+        } catch {
+            wsu.error.WsuError { message } => message
+        }
+    }
+}
+
+priv fn run_git(
+    workdir: str,
+    args: Vec<str>,
+) -> str needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+    wsu.process.run(test_exec(workdir), "git", args)?
+}
+
+/// Seeds a local bare Git remote under `<base>/_remotes/<name>.git` with an initial `main` commit containing `files`.
+priv fn make_bare_repo(
+    base: str,
+    name: str,
+    files: Vec<(str, str)>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, wsu.error.WsuError } {
+    let seed = std.path.join(base, "_seed-$name")
+    let bare = std.path.join(base, "_remotes/$name.git")
+    std.sys.Fs.make_dir_all(seed)?
+    std.sys.Fs.make_dir_all(bare)?
+    let _ = run_git(bare, ["init", "--bare", "-b", "main"])?
+    let _ = run_git(seed, ["init", "-b", "main"])?
+    for entry in files {
+        let full = std.path.join(seed, entry.0)
+        if (try std.path.parent(full)) is .Ok(parent_dir) {
+            if !parent_dir.is_empty() {
+                std.sys.Fs.make_dir_all(parent_dir)?
+            }
+        }
+        std.sys.write_text(full, entry.1)?
+    }
+    let _ = run_git(seed, ["add", "."])?
+    let _ = run_git(seed, ["commit", "-m", "Initial commit"])?
+    let _ = run_git(seed, ["remote", "add", "origin", bare.clone()])?
+    let _ = run_git(seed, ["push", "-u", "origin", "main"])?
+    bare
+}
+
+test "init creates a ready-to-build plain-directory Buck2 workspace" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-init-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+
+        let _ = run_wsu_ok(base, ["init", "local-ws"])?
+        let local_ws = std.path.join(base, "local-ws")
+        assert std.sys.Fs.read_text(std.path.join(local_ws, ".wsu.toml"))? == "vcs = \"git\"\n"
+        assert std.sys.Fs.exists(std.path.join(local_ws, "README.md"))?
+        assert std.sys.Fs.exists(std.path.join(local_ws, ".buckroot"))?
+        assert std.sys.Fs.read_text(std.path.join(local_ws, "toolchains/BUCK"))? == ""
+        assert !std.sys.Fs.exists(std.path.join(local_ws, ".git"))?
+        let buckcfg = std.sys.Fs.read_text(std.path.join(local_ws, ".buckconfig"))?
+        assert buckcfg.contains("[cells]\nroot = .\ntoolchains = toolchains\nprelude = prelude\nnone = none\n")
+        assert buckcfg.contains("[external_cells]\nprelude = bundled\n")
+        assert buckcfg.contains("[cell_aliases]\nconfig = prelude\n")
+        assert buckcfg.contains("target_platform_detector_spec = target:root//...->prelude//platforms:default\n")
+        assert buckcfg.contains("[build]\nexecution_platforms = prelude//platforms:default\n")
+        assert buckcfg.contains("[project]\nignore = .git\n")
+
+        // Empty workspace status succeeds cleanly with no rows.
+        assert run_wsu_ok(local_ws, ["status"])?.is_empty()
+
+        let err_inside = run_wsu_err(local_ws, ["init", "ws2"])?
+        assert err_inside.contains("outside of an existing workspace")
+
+        let err_exists = run_wsu_err(base, ["init", "local-ws"])?
+        assert err_exists.contains("already exists")
+    }
+}
+
+test "init and add wire Buck2 repos external_cells toolchains and plain repos" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-buck2-ws-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+
+        let rb_remote = make_bare_repo(
+            base,
+            "rules-blood",
+            [
+                (".buckconfig", """
+                [cells]
+                rules_blood = .
+                toolchains = tests/toolchains
+                prelude = prelude
+                none = none
+
+                [external_cells]
+                prelude = bundled
+
+                """)
+                ("tests/toolchains/BUCK", """
+                load(":toolchain.bzl", "blood_toolchain_download")
+
+                blood_toolchain_download(name = "blood")
+                """)
+                ("BUCK", "export_file(name = \"README.md\")\n")
+                ("README.md", "# rules-blood\n")
+            ],
+        )?
+        let rr_remote = make_bare_repo(
+            base,
+            "rules-rolldown",
+            [
+                (".buckconfig", """
+                [cells]
+                root = .
+
+                [cell_aliases]
+                rules_rolldown = root
+
+                [project]
+                ignore = .git, crates/target
+
+                """)
+                ("BUCK", "")
+            ],
+        )?
+        let al_remote = make_bare_repo(
+            base,
+            "aadhyaa-learning",
+            [
+                (".buckconfig", """
+                [cells]
+                aadhyaa_learning = .
+                toolchains = toolchains
+                rules_blood = rules_blood
+                prelude = prelude
+                none = none
+
+                [external_cells]
+                rules_blood = git
+                prelude = bundled
+
+                [external_cell_rules_blood]
+                git_origin = https://github.com/example/rules-blood.git
+                commit_hash = deadbeef
+
+                """)
+                ("toolchains/BUCK", """
+                load("@rules_blood//buck2:toolchain.bzl", "blood_toolchain_download")
+
+                blood_toolchain_download(name = "blood", version = "0.0.21")
+                """)
+                ("BUCK", "")
+            ],
+        )?
+        let notes_remote = make_bare_repo(
+            base,
+            "plain-notes",
+            [("README.md", "# plain-notes\n")],
+        )?
+
+        let _ = run_wsu_ok(base, ["init", "my-ws"])?
+        let ws = std.path.join(base, "my-ws")
+
+        // Add aadhyaa-learning first: imports rules_blood external pin + blood toolchain.
+        let _ = run_wsu_ok(ws, ["add", al_remote])?
+        let cfg1 = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
+        assert cfg1.contains("aadhyaa_learning = aadhyaa-learning\n")
+        assert cfg1.contains("# wsu:external:rules_blood\nrules_blood = git\n")
+        assert cfg1.contains("target:aadhyaa_learning//...->prelude//platforms:default")
+        assert cfg1.contains("ignore = .git, aadhyaa-learning/.git\n")
+        assert std.sys.Fs.stat(std.path.join(ws, "aadhyaa-learning/.git"))?.kind == std.sys.FileKind.Dir
+        assert !std.sys.Fs.exists(std.path.join(ws, ".git"))?
+
+        // Add rules-blood locally: promotes rules_blood to local and warns on conflicting blood toolchain.
+        let rb_cap = run_wsu_capture(ws, ["add", rb_remote])?
+        assert rb_cap.stderr.contains("blood")
+        let cfg2 = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
+        assert cfg2.contains("# wsu:local:rules_blood\nrules_blood = rules-blood\n")
+        assert !cfg2.contains("rules_blood = git")
+
+        // Add rules-rolldown and non-Buck2 plain-notes.
+        let _ = run_wsu_ok(ws, ["add", rr_remote])?
+        let _ = run_wsu_ok(ws, ["add", notes_remote])?
+        let cfg3 = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
+        assert cfg3.contains("rules_rolldown = rules-rolldown\n")
+        assert cfg3.contains("rules-rolldown/crates/target")
+        assert !cfg3.contains("plain_notes")
+        golden.assert_golden("golden", "buckconfig_wired.golden", cfg3)
+
+        let tc = std.sys.Fs.read_text(std.path.join(ws, "toolchains/BUCK"))?
+        assert tc.contains("# wsu:start\n")
+        assert tc.contains("load(\"@rules_blood//buck2:toolchain.bzl\", \"blood_toolchain_download\")")
+        assert tc.contains("load(\"@rules_blood//tests/toolchains:toolchain.bzl\", \"blood_toolchain_download\")")
+
+        let st = run_wsu_ok(ws, [])?
+        assert !st.contains("my-ws")
+        assert st.contains("[buck2:aadhyaa_learning]")
+        assert st.contains("[buck2:rules_blood]")
+        assert st.contains("[buck2:rules_rolldown]")
+        assert st.contains("plain-notes")
+        assert !st.contains("A: ahead")
+
+        // Removing rules-blood restores external_cells pin because aadhyaa-learning remains.
+        let _ = run_wsu_ok(ws, ["remove", "rules-blood"])?
+        let cfg4 = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
+        assert !cfg4.contains("rules_blood = rules-blood")
+        assert cfg4.contains("# wsu:external:rules_blood\nrules_blood = git\n")
+        assert !cfg4.contains("rules-blood/.git")
+
+        // Deleting local directory without `wsu remove` flags missing override in status.
+        std.sys.Fs.remove_tree(std.path.join(ws, "rules-rolldown"))?
+        let missing_out = run_wsu_ok(ws, ["status"])?
+        assert missing_out.contains("rules-rolldown")
+        assert missing_out.contains("missing  [buck2:rules_rolldown]")
+        let _ = run_wsu_ok(ws, ["remove", "rules-rolldown", "--force"])?
+        assert !run_wsu_ok(ws, ["status"])?.contains("rules-rolldown")
+    }
+}
+
+test "buck2 add remove fallback and missing dir cleanup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-buck2-e2e-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+
+        let remote_url = make_bare_repo(
+            base,
+            "shared-lib",
+            [
+                (".buckconfig", """
+                [repositories]
+                root = .
+                shared_lib = .
+
+                """)
+                (".buckroot", "")
+                ("BUCK", "")
+            ],
+        )?
+
+        let _ = run_wsu_ok(base, ["init", "ws"])?
+        let ws = std.path.join(base, "ws")
+        let initial_root = """
+        [repositories]
+        root = .
+        prelude = prelude
+        shared_lib = external/shared_lib
+
+        [external_cells]
+        shared_lib = git
+
+        [external_cell_shared_lib]
+        git_origin = https://github.com/testuser/shared-lib.git
+        commit_hash = deadbeef
+
+        [parser]
+        target_platform_detector_spec = target:root//...->prelude//platforms:default
+
+        [project]
+        ignore = .git
+
+        """
+        std.sys.write_text(std.path.join(ws, ".buckconfig"), initial_root)?
+
+        let _ = run_wsu_ok(ws, ["add", remote_url.clone()])?
+        let after_add = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
+        assert after_add.contains("shared_lib = shared-lib\n")
+        assert after_add.contains("# wsu:remote-cell:shared_lib = git\n")
+        assert run_git(std.path.join(ws, "shared-lib"), ["status", "--porcelain"])?.trim().is_empty()
+
+        let _ = run_wsu_ok(ws, ["remove", "shared-lib"])?
+        let after_remove = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
+        assert after_remove == initial_root
+        assert !std.sys.Fs.exists(std.path.join(ws, "shared-lib"))?
+
+        // Removing a repo whose local directory was deleted still cleans .buckconfig.
+        let _ = run_wsu_ok(ws, ["add", remote_url])?
+        std.sys.Fs.remove_tree(std.path.join(ws, "shared-lib"))?
+        let _ = run_wsu_ok(ws, ["remove", "shared-lib"])?
+        assert std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))? == initial_root
+    }
+}
+
+test "status reports synced ahead behind diverged dirty and detached states" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-status-git-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+
+        let remote = make_bare_repo(base, "app", [("a.txt", "one\n")])?
+        let _ = run_wsu_ok(base, ["init", "ws"])?
+        let ws = std.path.join(base, "ws")
+        let _ = run_wsu_ok(ws, ["add", remote])?
+        let app = std.path.join(ws, "app")
+
+        // In sync with remote.
+        let synced = run_wsu_ok(ws, ["status"])?
+        assert synced.contains("app  *main, S")
+
+        // Ahead of remote.
+        std.sys.write_text(std.path.join(app, "a.txt"), "two\n")?
+        let _ = run_git(app, ["add", "."])?
+        let _ = run_git(app, ["commit", "-m", "c2"])?
+        let ahead = run_wsu_ok(ws, ["status"])?
+        assert ahead.contains("A *main")
+
+        // Behind remote.
+        let _ = run_git(app, ["push", "origin", "main"])?
+        let _ = run_git(app, ["reset", "--hard", "HEAD~1"])?
+        let behind = run_wsu_ok(ws, ["status"])?
+        assert behind.contains("B *main")
+
+        // Diverged from remote.
+        std.sys.write_text(std.path.join(app, "b.txt"), "diverge\n")?
+        let _ = run_git(app, ["add", "."])?
+        let _ = run_git(app, ["commit", "-m", "c-div"])?
+        let diverged = run_wsu_ok(ws, ["status"])?
+        assert diverged.contains("D *main")
+
+        // Dirty file count.
+        std.sys.write_text(std.path.join(app, "dirty.txt"), "untracked\n")?
+        let dirty = run_wsu_ok(ws, ["status"])?
+        assert dirty.contains("1 files")
+
+        // Detached HEAD.
+        let _ = run_git(app, ["checkout", "--detach", "HEAD"])?
+        let detached = run_wsu_ok(ws, ["status"])?
+        assert detached.contains("*HEAD(")
+    }
+}
+
+test "rendered status table matches golden across synced, ahead, behind, dirty, and Buck2 repos" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-status-golden-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+
+        let alpha_remote = make_bare_repo(
+            base,
+            "alpha",
+            [
+                (".buckconfig", "[cells]\nalpha = .\n")
+                ("BUCK", "")
+            ],
+        )?
+        let beta_remote = make_bare_repo(
+            base,
+            "beta-service",
+            [
+                (".buckconfig", "[cells]\nbeta_service = .\n")
+                ("BUCK", "")
+            ],
+        )?
+        let notes_remote = make_bare_repo(base, "notes", [("README.md", "# notes\n")])?
+
+        let _ = run_wsu_ok(base, ["init", "ws"])?
+        let ws = std.path.join(base, "ws")
+        let _ = run_wsu_ok(ws, ["add", alpha_remote])?
+        let _ = run_wsu_ok(ws, ["add", beta_remote])?
+        let _ = run_wsu_ok(ws, ["add", notes_remote])?
+
+        // beta-service: ahead of origin with 1 untracked file.
+        let beta = std.path.join(ws, "beta-service")
+        let _ = run_git(beta, ["commit", "--allow-empty", "-m", "local work"])?
+        std.sys.write_text(std.path.join(beta, "wip.txt"), "wip\n")?
+
+        // notes: behind origin by 1 commit.
+        let notes = std.path.join(ws, "notes")
+        let _ = run_git(notes, ["commit", "--allow-empty", "-m", "upstream commit"])?
+        let _ = run_git(notes, ["push", "origin", "main"])?
+        let _ = run_git(notes, ["reset", "--hard", "HEAD~1"])?
+
+        let table = run_wsu_ok(ws, ["status"])?
+        golden.assert_golden("golden", "status_table.golden", table)
+    }
+}
+
+test "error cases for unknown repo non-repo dir outside workspace and occupied target" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-edge-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+
+        assert run_wsu_err(base, ["status"])?.contains(".wsu.toml")
+
+        let _ = run_wsu_ok(base, ["init", "ws"])?
+        let ws = std.path.join(base, "ws")
+
+        assert run_wsu_err(ws, ["remove", "ghost"])?.contains("is not a repository")
+
+        // A plain non-repo folder without a Buck2 override is refused and left intact.
+        let notes = std.path.join(ws, "notes")
+        std.sys.Fs.create_dir(notes)?
+        assert run_wsu_err(ws, ["remove", "notes"])?.contains("is not a repository")
+        assert std.sys.Fs.exists(notes)?
+
+        std.sys.Fs.create_dir(std.path.join(ws, "occupied"))?
+        assert run_wsu_err(ws, ["add", "occupied", "--user", "testuser"])?.contains("already exists")
+        assert !run_wsu_err(ws, ["add", std.path.join(base, "does-not-exist.git")])?.is_empty()
+    }
+}
+
+test "commands work from a workspace subdirectory and from inside a member repo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-subdir-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let remote = make_bare_repo(base, "letter-games", [(".buckconfig", "[cells]\nletter_games = .\n"), ("sub/a.txt", "ok\n")])?
+        let _ = run_wsu_ok(base, ["init", "ws"])?
+        let ws = std.path.join(base, "ws")
+        std.sys.Fs.create_dir(std.path.join(ws, "docs"))?
+
+        let _ = run_wsu_ok(std.path.join(ws, "docs"), ["add", remote])?
+
+        assert std.sys.Fs.exists(std.path.join(ws, "letter-games/.buckconfig"))?
+        assert std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?.contains("letter_games = letter-games\n")
+
+        // Running status from inside a member repository still walks up to .wsu.toml.
+        let status = run_wsu_ok(std.path.join(ws, "letter-games/sub"), ["status"])?
+        assert status.contains("letter-games")
+        assert status.contains("[buck2:letter_games]")
+    }
+}
+
+test "remove clears an override whose repository directory is missing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-stale-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let _ = run_wsu_ok(base, ["init", "ws"])?
+        let ws = std.path.join(base, "ws")
+        let cfg = std.path.join(ws, ".buckconfig")
+        std.sys.write_text(cfg, "[cells]\nroot = .\n# wsu:local:gone\ngone = gone\n")?
+        assert run_wsu_ok(ws, ["status"])?.contains("missing  [buck2:gone]")
+
+        let _ = run_wsu_ok(ws, ["remove", "gone"])?
+
+        assert std.sys.Fs.read_text(cfg)? == "[cells]\nroot = .\n"
+    }
+}
+
+test "status discovers manually cloned repositories and remove deletes them" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-manual-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let remote = make_bare_repo(base, "plain-lib", [("README.md", "# plain-lib\n")])?
+        let _ = run_wsu_ok(base, ["init", "ws"])?
+        let ws = std.path.join(base, "ws")
+        let _ = run_git(ws, ["clone", "--", remote, "plain-lib"])?
+
+        let status = run_wsu_ok(ws, ["status"])?
+        assert status.contains("plain-lib  *main, S")
+
+        let _ = run_wsu_ok(ws, ["remove", "plain-lib"])?
+        assert !std.sys.Fs.exists(std.path.join(ws, "plain-lib"))?
+        assert run_wsu_ok(ws, ["status"])?.is_empty()
+    }
+}
+
+/// Creates workspace `<base>/ws` with the clean, pushed Buck2 repository `lib`, and returns the workspace path.
+priv fn make_workspace_with_lib(
+    base: str,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, cli.Usage, wsu.error.WsuError } {
+    let remote = make_bare_repo(base, "lib", [("BUCK", "export_file(name = \"lib\", src = \"BUCK\")\n")])?
+    let _ = run_wsu_ok(base, ["init", "ws"])?
+    let ws = std.path.join(base, "ws")
+    let _ = run_wsu_ok(ws, ["add", remote])?
+    ws
+}
+
+test "remove refuses uncommitted changes and leaves the workspace unchanged" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-dirty-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ws = make_workspace_with_lib(tmp.path())?
+        let lib = std.path.join(ws, "lib")
+        let manifest = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
+
+        std.sys.write_text(std.path.join(lib, "new.txt"), "new\n")?
+        let untracked = run_wsu_err(ws, ["remove", "lib"])?
+        let _ = run_git(lib, ["add", "new.txt"])?
+        let staged = run_wsu_err(ws, ["remove", "lib"])?
+        let _ = run_git(lib, ["reset", "--hard"])?
+        std.sys.write_text(std.path.join(lib, "BUCK"), "changed\n")?
+        let unstaged = run_wsu_err(ws, ["remove", "lib"])?
+
+        assert untracked.contains("'lib' has 1 uncommitted file. ")
+        assert untracked.contains("wsu remove --force lib")
+        assert staged.contains("1 uncommitted file")
+        assert unstaged.contains("1 uncommitted file")
+        assert std.sys.Fs.read_text(std.path.join(lib, "BUCK"))? == "changed\n"
+        assert std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))? == manifest
+    }
+}
+
+test "remove refuses unpushed commits on any branch and stashes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-unpushed-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ws = make_workspace_with_lib(tmp.path())?
+        let lib = std.path.join(ws, "lib")
+        std.sys.write_text(std.path.join(lib, "BUCK"), "stashed\n")?
+        let _ = run_git(lib, ["stash"])?
+        let _ = run_git(lib, ["checkout", "-b", "feature"])?
+        let _ = run_git(lib, ["commit", "--allow-empty", "-m", "Local work"])?
+        let _ = run_git(lib, ["checkout", "main"])?
+
+        let error = run_wsu_err(ws, ["remove", "lib"])?
+
+        assert error.contains("'lib' has 1 stash, 1 unpushed commit. ")
+        assert std.sys.Fs.exists(lib)?
+    }
+}
+
+test "remove with force discards uncommitted and unpushed work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-force-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ws = make_workspace_with_lib(tmp.path())?
+        let lib = std.path.join(ws, "lib")
+        let _ = run_git(lib, ["commit", "--allow-empty", "-m", "Local work"])?
+        std.sys.write_text(std.path.join(lib, "new.txt"), "new\n")?
+
+        let _ = run_wsu_ok(ws, ["remove", "--force", "lib"])?
+
+        assert !std.sys.Fs.exists(lib)?
+        assert !std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?.contains("lib = ")
+    }
+}

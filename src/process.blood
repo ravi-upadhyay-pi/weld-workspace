@@ -1,0 +1,89 @@
+namespace wsu.process
+
+/// A name and value: an environment variable, or a program name and the path to run for it.
+@derive(Eq, Show)
+pub struct EnvVar {
+    pub key: str
+    pub value: str
+}
+
+/// Where and how to run child processes such as `git`.
+pub struct ExecEnv {
+    /// Working directory; "" is the directory of the current process.
+    pub cwd: str
+    pub extra_env: Vec<EnvVar> = []
+    /// Paths to run instead of looking a program up on `PATH`.
+    pub bin_overrides: Vec<EnvVar> = []
+}
+
+/// Returns `e` with a different working directory.
+pub fn ExecEnv.with_cwd(e: ExecEnv, cwd: str) -> ExecEnv {
+    ExecEnv { cwd: cwd.clone(), ..e.clone() }
+}
+
+/// Resolves `rel` against the working directory.
+pub fn ExecEnv.path(e: ExecEnv, rel: str) -> str {
+    std.path.join(e.cwd, rel)
+}
+
+/// Runs `program` and returns its stdout, or fails with its error output when it exits with an error.
+pub fn run(
+    exec: ExecEnv,
+    program: str,
+    args: Vec<str>,
+) -> str needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+    let command = std.sys.Command {
+        program: resolve_program(exec, program)
+        args: args.clone()
+        cwd: exec.cwd.clone()
+        env: .Some(build_env(exec))
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+    let output = try {
+        std.sys.run_bytes(command, 0)?
+    } catch {
+        e => fail wsu.error.from_io("failed to execute '$program'", e)
+    }
+    let stdout = std.text.from_utf8_lossy(output.stdout)
+    if output.status == std.sys.Exit.Code(0) {
+        return stdout
+    }
+    let stderr = std.text.from_utf8_lossy(output.stderr).trim()
+    let reason = if stderr.is_empty() { stdout.trim() } else { move stderr }
+    fail wsu.error.msg("command failed ($program ${std.text.join(args, " ")}): $reason")
+}
+
+/// Runs `program` and returns its stdout, or `.None` when it cannot run or exits with an error.
+pub fn try_run(
+    exec: ExecEnv,
+    program: str,
+    args: Vec<str>,
+) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    (try run(exec, program, args)).ok()
+}
+
+/// Returns a test-supplied binary override for `program`, or `program` unchanged for `PATH` lookup.
+priv fn resolve_program(exec: ExecEnv, program: str) -> str {
+    for entry in exec.bin_overrides {
+        if entry.key == program {
+            return entry.value.clone()
+        }
+    }
+    program.clone()
+}
+
+/// Builds the child environment by inheriting the current process env and applying `exec.extra_env`.
+priv fn build_env(exec: ExecEnv) -> Vec<str> needs { std.sys.Env } {
+    let variables: Map<str, str> = Map.new()
+    for variable in std.sys.Env.vars() {
+        variables.insert(variable.0.clone(), variable.1.clone())
+    }
+    for variable in exec.extra_env {
+        variables.insert(variable.key.clone(), variable.value.clone())
+    }
+    let entries: Vec<str> = []
+    variables.for_each { key, value => entries.push("$key=$value") }
+    entries
+}

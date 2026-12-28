@@ -1,0 +1,276 @@
+namespace wsu.git
+
+/// State of a local branch relative to the branch of the same name on the remote.
+@derive(Copy, Eq, Show)
+priv enum PushState {
+    UpToDate
+    Ahead
+    Behind
+    Diverged
+    NoRemote
+}
+
+priv struct Branch {
+    name: str
+    state: PushState
+    active: bool
+}
+
+/// Aggregated Git and Buck2 workspace status for one member repository.
+priv struct RepoStatus {
+    name: str
+    workspace_tags: Vec<str>
+    missing: bool = false
+    branches: Vec<Branch> = []
+    uncommitted_count: u64 = 0
+    last_fetch_unix: Option<u64> = .None
+}
+
+/// A build-file entry that points a Buck2 cell at a local path.
+priv struct Override {
+    path: str
+    tag: str
+    managed: bool
+}
+
+/// Describes unsaved work in the repository at `repo.cwd`, such as "2 unpushed commits".
+pub fn unsaved_work(
+    repo: wsu.process.ExecEnv,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    let work: Vec<str> = []
+    if wsu.workspace.path_exists(repo.path(".git")) {
+        // Request all untracked files explicitly so local Git config cannot hide them.
+        let args: Vec<str> = ["status", "--porcelain", "--untracked-files=all"]
+        push_count(mut work, wsu.process.run(repo, "git", args)?.lines().len(), "uncommitted file", "uncommitted files")
+    }
+    push_count(mut work, wsu.process.run(repo, "git", ["stash", "list"])?.lines().len(), "stash", "stashes")
+    let unpushed = wsu.process.run(repo, "git", ["rev-list", "--branches", "HEAD", "--not", "--remotes"])?
+    push_count(mut work, unpushed.lines().len(), "unpushed commit", "unpushed commits")
+    work
+}
+
+priv fn push_count(mut out: Vec<str>, count: u64, singular: str, plural: str) {
+    if count > 0 {
+        out.push("$count ${if count == 1 { singular } else { plural }}")
+    }
+}
+
+/// Renders the status of every repository in the workspace at `exec.cwd`, one line each.
+pub fn status_text(
+    exec: wsu.process.ExecEnv,
+    remote: str,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    let statuses = collect_statuses(exec, remote)?
+    let name_width: u64 = 0
+    for status in statuses {
+        name_width = std.num.max(name_width, status.name.len())
+    }
+    let now_unix = unix_seconds(std.sys.Clock.wall())
+    let text = std.text.Builder.new()
+    for group in 0..3 {
+        for status in statuses {
+            if attention_group(status) == group {
+                text.push_line(format_status(status, name_width, now_unix))
+            }
+        }
+    }
+    text.finish()
+}
+
+/// Discovers member repositories from immediate child directories containing `.git` plus `.buckconfig` overrides.
+/// Missing `wsu`-managed Buck2 overrides are included with `missing = true`.
+priv fn collect_statuses(
+    exec: wsu.process.ExecEnv,
+    remote: str,
+) -> Vec<RepoStatus> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    let child_repos = wsu.workspace.list_child_git_repos(exec.cwd)?
+    let overrides = list_overrides(exec.cwd)?
+    let paths: Vec<str> = []
+    for repo in child_repos {
+        paths.push(repo.clone())
+    }
+    for entry in overrides {
+        if !entry.path.is_empty() && entry.path != "." {
+            paths.push(entry.path.clone())
+        }
+    }
+    let statuses: Vec<RepoStatus> = []
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(".")
+    for path in paths {
+        if !seen.insert(path.clone()) {
+            continue
+        }
+        let tags: Vec<str> = []
+        let is_managed_override = false
+        for entry in overrides {
+            if entry.path == path {
+                tags.push(entry.tag.clone())
+                is_managed_override = is_managed_override || entry.managed
+            }
+        }
+        let directory = exec.path(path)
+        if wsu.workspace.path_exists(std.path.join(directory, ".git")) {
+            statuses.push(repo_status(exec.with_cwd(directory), path, remote, move tags)?)
+        } else if is_managed_override {
+            statuses.push(RepoStatus { name: path.clone(), workspace_tags: move tags, missing: true })
+        }
+    }
+    statuses
+}
+
+priv fn list_overrides(root: str) -> Vec<Override> needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let overrides: Vec<Override> = []
+    for entry in wsu.buck2.workspace_overrides(root)? {
+        overrides.push(Override {
+            path: wsu.workspace.normalize_rel_path(entry.path)
+            tag: "buck2:${entry.cell_name}"
+            managed: entry.managed
+        })
+    }
+    overrides
+}
+
+/// Inspects one checked-out Git repository's branches, dirty file count, and last fetch timestamp.
+priv fn repo_status(
+    repo: wsu.process.ExecEnv,
+    name: str,
+    remote: str,
+    move workspace_tags: Vec<str>,
+) -> RepoStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    RepoStatus {
+        name: name.clone()
+        workspace_tags: move workspace_tags
+        branches: list_branches(repo, remote)?
+        uncommitted_count: wsu.process.run(repo, "git", ["status", "--porcelain"])?.lines().len()
+        last_fetch_unix: last_fetch_time(repo)
+    }
+}
+
+/// Lists local branches, then the checked-out branch or commit if it is not one of them.
+priv fn list_branches(
+    repo: wsu.process.ExecEnv,
+    remote: str,
+) -> Vec<Branch> needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+    let head = (wsu.process.try_run(repo, "git", ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? "").trim()
+    let branches: Vec<Branch> = []
+    for name in wsu.process.run(repo, "git", ["for-each-ref", "--format=%(refname:short)", "refs/heads"])?.lines() {
+        branches.push(Branch {
+            name: name.clone()
+            state: push_state(repo, name, remote)
+            active: name == head
+        })
+    }
+    if head.is_empty() {
+        let commit = wsu.process.run(repo, "git", ["rev-parse", "--short=7", "HEAD"])?.trim()
+        branches.push(Branch { name: "HEAD($commit)", state: .UpToDate, active: true })
+    } else if !branches.any({ branch => branch.active }) {
+        // The branch exists only by name until its first commit.
+        branches.push(Branch { name: move head, state: .NoRemote, active: true })
+    }
+    branches
+}
+
+/// Compares local `branch` against `<remote>/<branch>` via `git rev-list --left-right --count`.
+priv fn push_state(
+    repo: wsu.process.ExecEnv,
+    branch: str,
+    remote: str,
+) -> PushState needs { std.sys.Env, std.sys.Process } {
+    let range = "refs/heads/$branch...refs/remotes/$remote/$branch"
+    let .Some(counts) = wsu.process.try_run(repo, "git", ["rev-list", "--left-right", "--count", move range]) else {
+        return .NoRemote
+    }
+    let ahead_behind = std.text.split_whitespace(counts)
+    let is_ahead = ahead_behind[0] != "0"
+    let is_behind = ahead_behind[1] != "0"
+    if is_ahead && is_behind {
+        .Diverged
+    } else if is_ahead {
+        .Ahead
+    } else if is_behind {
+        .Behind
+    } else {
+        .UpToDate
+    }
+}
+
+/// Returns the modification time of `FETCH_HEAD` in Unix seconds as an approximation of the last `git fetch`.
+priv fn last_fetch_time(
+    repo: wsu.process.ExecEnv,
+) -> Option<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(fetch_head) = wsu.process.try_run(repo, "git", ["rev-parse", "--git-path", "FETCH_HEAD"]) else {
+        return .None
+    }
+    try {
+        .Some(unix_seconds(std.sys.Fs.stat(repo.path(fetch_head.trim()))?.modified))
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn unix_seconds(time: std.time.Timestamp) -> u64 {
+    (std.num.max(time.ns, 0) / 1_000_000_000).to_u64()
+}
+
+priv fn is_synced(status: RepoStatus) -> bool {
+    status.branches.all({ branch => branch.state == PushState.UpToDate })
+}
+
+/// Orders output: 0 for missing or uncommitted work, 1 for unsynced branches, 2 for everything else.
+priv fn attention_group(status: RepoStatus) -> u64 {
+    if status.missing || status.uncommitted_count > 0 {
+        0
+    } else if !is_synced(status) {
+        1
+    } else {
+        2
+    }
+}
+
+/// Formats one repository status line with aligned name, branch/sync markers (`A`/`B`/`D`/`N`/`S`, `*`), and Buck2 cell tags.
+priv fn format_status(status: RepoStatus, name_width: u64, now_unix: u64) -> str {
+    let details: Vec<str> = []
+    if status.missing {
+        details.push("missing")
+    }
+    if status.uncommitted_count > 0 {
+        details.push("${status.uncommitted_count} files")
+    }
+    for branch in status.branches {
+        let marker = if branch.active { "*" } else { "" }
+        match branch.state {
+            .Ahead => details.push("A $marker${branch.name}")
+            .Behind => details.push("B $marker${branch.name}")
+            .Diverged => details.push("D $marker${branch.name}")
+            .NoRemote => details.push("N $marker${branch.name}")
+            .UpToDate => {
+                if branch.active {
+                    details.push("*${branch.name}")
+                }
+            }
+        }
+    }
+    if attention_group(status) == 2 {
+        details.push(match status.last_fetch_unix {
+            .Some(fetch_unix) => "S ${format_age(fetch_unix, now_unix)}"
+            .None => "S"
+        })
+    }
+    let padding = " ".repeat(name_width - status.name.len())
+    let tags = if status.workspace_tags.is_empty() { "" } else { "  [${std.text.join(status.workspace_tags, ", ")}]" }
+    "${status.name}$padding  ${std.text.join(details, ", ")}$tags"
+}
+
+priv fn format_age(then_unix: u64, now_unix: u64) -> str {
+    let seconds = now_unix - std.num.min(then_unix, now_unix)
+    if seconds >= 86_400 {
+        "${seconds / 86_400}d"
+    } else if seconds >= 3_600 {
+        "${seconds / 3_600}h"
+    } else if seconds >= 60 {
+        "${seconds / 60}m"
+    } else {
+        "now"
+    }
+}

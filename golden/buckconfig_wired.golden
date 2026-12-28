@@ -1,0 +1,31 @@
+[cells]
+root = .
+toolchains = toolchains
+prelude = prelude
+none = none
+# wsu:local:aadhyaa_learning
+aadhyaa_learning = aadhyaa-learning
+# wsu:local:rules_blood
+rules_blood = rules-blood
+# wsu:local:rules_rolldown
+rules_rolldown = rules-rolldown
+
+[external_cells]
+prelude = bundled
+
+[cell_aliases]
+config = prelude
+ovr_config = prelude
+fbcode = none
+fbsource = none
+fbcode_macros = none
+buck = none
+
+[parser]
+target_platform_detector_spec = target:root//...->prelude//platforms:default target:aadhyaa_learning//...->prelude//platforms:default target:rules_blood//...->prelude//platforms:default target:rules_rolldown//...->prelude//platforms:default
+
+[build]
+execution_platforms = prelude//platforms:default
+
+[project]
+ignore = .git, aadhyaa-learning/.git, rules-blood/.git, rules-rolldown/.git, rules-rolldown/crates/target

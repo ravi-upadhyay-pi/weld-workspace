@@ -1,0 +1,489 @@
+namespace wsu.buck2_tests
+
+test "add and remove preserves remote cell and external_cells fallback" {
+    let initial = """
+    [repositories]
+    root = .
+    prelude = prelude
+    my_lib = external/my_lib
+
+    [external_cells]
+    my_lib = git
+
+    [external_cell_my_lib]
+    git_origin = https://github.com/org/my-lib.git
+    commit_hash = deadbeef
+
+    """
+
+    let added = wsu.buck2.add_override_to_content(initial, "my_lib", "my-lib")
+    assert added.contains("my_lib = my-lib\n")
+    assert added.contains("# wsu:original:my_lib = external/my_lib\n")
+    assert added.contains("# wsu:remote-cell:my_lib = git\n")
+
+    let overrides = wsu.buck2.parse_workspace_overrides(added)
+    assert overrides.len() == 1
+    assert overrides[0].cell_name == "my_lib"
+    assert overrides[0].path == "my-lib"
+    assert overrides[0].managed
+
+    let removed = wsu.buck2.remove_override_from_content(added, "my-lib")
+    assert removed == initial
+}
+
+test "add and remove without prior entry restores clean repositories section" {
+    let initial = "[repositories]\nroot = .\n"
+
+    let added = wsu.buck2.add_override_to_content(initial, "pkg", "pkg")
+    assert added.contains("# wsu:local:pkg\npkg = pkg\n")
+
+    let removed = wsu.buck2.remove_override_from_content(added, "pkg")
+    assert removed == initial
+}
+
+test "add_override is idempotent" {
+    let initial = """
+    [repositories]
+    root = .
+    my_lib = vendor/my_lib
+
+    """
+
+    let once = wsu.buck2.add_override_to_content(initial, "my_lib", "my-lib")
+    let twice = wsu.buck2.add_override_to_content(once, "my_lib", "my-lib")
+
+    assert once == twice
+}
+
+test "parse_self_cell reads non-root entry and cell_aliases" {
+    let content = """
+    [repositories]
+    root = .
+    template = .
+    prelude = prelude
+
+    """
+
+    assert wsu.buck2.parse_self_cell_name(content) == .Some("template")
+
+    let aliased = """
+    [cells]
+    root = .
+
+    [cell_aliases]
+    rules_rolldown = root
+
+    """
+    assert wsu.buck2.parse_self_cell_name(aliased) == .Some("rules_rolldown")
+}
+
+test "sanitize_cell_name normalizes hyphenated repo names to valid Buck2 identifiers" {
+    assert wsu.buck2.sanitize_cell_name("rules-blood") == "rules_blood"
+    assert wsu.buck2.sanitize_cell_name("rules-rolldown") == "rules_rolldown"
+    assert wsu.buck2.sanitize_cell_name("aadhyaa-learning") == "aadhyaa_learning"
+    assert wsu.buck2.sanitize_cell_name("My.Lib-v2") == "my_lib_v2"
+    assert wsu.buck2.sanitize_cell_name("123-bad!") == "bad"
+    assert wsu.buck2.sanitize_cell_name("---") == "cell"
+}
+
+test "filesystem add resolves cell name from self cell cell_aliases or sanitized repo name" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-buck2-cells-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, ".buckconfig"), wsu.buck2.starter_buckconfig())?
+
+        // Repo with .buckconfig self-cell (like rules-blood).
+        let rb = std.path.join(root, "rules-blood")
+        std.sys.Fs.make_dir_all(rb)?
+        std.sys.write_text(std.path.join(rb, ".buckconfig"), "[cells]\nrules_blood = .\n")?
+
+        // Repo with .buckconfig [cell_aliases] (like rules-rolldown).
+        let rr = std.path.join(root, "rules-rolldown")
+        std.sys.Fs.make_dir_all(rr)?
+        std.sys.write_text(std.path.join(rr, ".buckconfig"), """
+        [cells]
+        root = .
+
+        [cell_aliases]
+        rules_rolldown = root
+
+        """)?
+
+        // Repo with BUCK only and hyphenated name (like aadhyaa-learning).
+        let al = std.path.join(root, "aadhyaa-learning")
+        std.sys.Fs.make_dir_all(al)?
+        std.sys.write_text(std.path.join(al, "BUCK"), "")?
+
+        let o1 = wsu.buck2.add_to_workspace(root, "rules-blood")?
+        let o2 = wsu.buck2.add_to_workspace(root, "rules-rolldown")?
+        let o3 = wsu.buck2.add_to_workspace(root, "aadhyaa-learning")?
+
+        assert o1.cell_name == "rules_blood"
+        assert o2.cell_name == "rules_rolldown"
+        assert o3.cell_name == "aadhyaa_learning"
+
+        let cfg = std.sys.Fs.read_text(std.path.join(root, ".buckconfig"))?
+        assert cfg.contains("rules_blood = rules-blood\n")
+        assert cfg.contains("rules_rolldown = rules-rolldown\n")
+        assert cfg.contains("aadhyaa_learning = aadhyaa-learning\n")
+        assert cfg.contains("target:rules_blood//...->prelude//platforms:default")
+        assert cfg.contains("target:rules_rolldown//...->prelude//platforms:default")
+        assert cfg.contains("target:aadhyaa_learning//...->prelude//platforms:default")
+        assert cfg.contains("rules-blood/.git")
+
+        let _ = wsu.buck2.remove_from_workspace(root, "rules-blood")?
+        let after = std.sys.Fs.read_text(std.path.join(root, ".buckconfig"))?
+        assert !after.contains("rules_blood")
+        assert after.contains("rules_rolldown = rules-rolldown\n")
+        assert after.contains("aadhyaa_learning = aadhyaa-learning\n")
+        assert !after.contains("rules-blood/.git")
+    }
+}
+
+test "external_cells are imported promoted to local on add and restored on remove" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-buck2-ext-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, ".buckconfig"), wsu.buck2.starter_buckconfig())?
+
+        let app = std.path.join(root, "my-app")
+        std.sys.Fs.make_dir_all(app)?
+        std.sys.write_text(std.path.join(app, ".buckconfig"), """
+        [cells]
+        my_app = .
+        rules_blood = rules_blood
+        prelude = prelude
+        none = none
+
+        [external_cells]
+        rules_blood = git
+        prelude = bundled
+
+        [external_cell_rules_blood]
+        git_origin = https://github.com/ravi-upadhyay-pi/rules-blood.git
+        commit_hash = deadbeef
+
+        [project]
+        ignore = .git, crates/target
+
+        """)?
+
+        let r_app = wsu.buck2.add_to_workspace(root, "my-app")?
+        assert r_app.warnings.is_empty()
+        let cfg1 = std.sys.Fs.read_text(std.path.join(root, ".buckconfig"))?
+        assert cfg1.contains("# wsu:external:rules_blood\nrules_blood = rules_blood\n")
+        assert cfg1.contains("# wsu:external:rules_blood\nrules_blood = git\n")
+        assert cfg1.contains("[external_cell_rules_blood]\ngit_origin = https://github.com/ravi-upadhyay-pi/rules-blood.git\ncommit_hash = deadbeef\n")
+        assert cfg1.contains("ignore = .git, my-app/.git, my-app/crates/target\n")
+
+        // Adding rules-blood locally removes its external_cells pin so local overrides remote.
+        let rb = std.path.join(root, "rules-blood")
+        std.sys.Fs.make_dir_all(rb)?
+        std.sys.write_text(std.path.join(rb, ".buckconfig"), "[cells]\nrules_blood = .\n")?
+        let r_rb = wsu.buck2.add_to_workspace(root, "rules-blood")?
+        assert r_rb.warnings.is_empty()
+        let cfg2 = std.sys.Fs.read_text(std.path.join(root, ".buckconfig"))?
+        assert cfg2.contains("# wsu:local:rules_blood\nrules_blood = rules-blood\n")
+        assert !cfg2.contains("# wsu:external:rules_blood")
+        assert !cfg2.contains("rules_blood = git")
+
+        // Removing rules-blood restores the external_cells pin because my-app still needs it.
+        let _ = wsu.buck2.remove_from_workspace(root, "rules-blood")?
+        let cfg3 = std.sys.Fs.read_text(std.path.join(root, ".buckconfig"))?
+        assert !cfg3.contains("rules_blood = rules-blood")
+        assert cfg3.contains("# wsu:external:rules_blood\nrules_blood = git\n")
+        assert cfg3.contains("commit_hash = deadbeef\n")
+
+        // Removing my-app drops external_cells no remaining repo needs.
+        let _ = wsu.buck2.remove_from_workspace(root, "my-app")?
+        let cfg4 = std.sys.Fs.read_text(std.path.join(root, ".buckconfig"))?
+        assert cfg4 == wsu.buck2.starter_buckconfig()
+    }
+}
+
+test "conflicting external_cell pins keep existing root pin and emit warning" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-buck2-ext-warn-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, ".buckconfig"), wsu.buck2.starter_buckconfig())?
+
+        let r1 = std.path.join(root, "repo-one")
+        std.sys.Fs.make_dir_all(r1)?
+        std.sys.write_text(std.path.join(r1, ".buckconfig"), """
+        [cells]
+        repo_one = .
+        dep_a = dep_a
+
+        [external_cells]
+        dep_a = git
+
+        [external_cell_dep_a]
+        git_origin = https://example.com/dep-a.git
+        commit_hash = 1111111
+
+        """)?
+        let r2 = std.path.join(root, "repo-two")
+        std.sys.Fs.make_dir_all(r2)?
+        std.sys.write_text(std.path.join(r2, ".buckconfig"), """
+        [cells]
+        repo_two = .
+        dep_a = dep_a
+
+        [external_cells]
+        dep_a = git
+
+        [external_cell_dep_a]
+        git_origin = https://example.com/dep-a.git
+        commit_hash = 2222222
+
+        """)?
+
+        let out1 = wsu.buck2.add_to_workspace(root, "repo-one")?
+        assert out1.warnings.is_empty()
+        let out2 = wsu.buck2.add_to_workspace(root, "repo-two")?
+        assert out2.warnings.len() == 1
+        assert out2.warnings[0].contains("dep_a")
+        let cfg = std.sys.Fs.read_text(std.path.join(root, ".buckconfig"))?
+        assert cfg.contains("commit_hash = 1111111")
+        assert !cfg.contains("commit_hash = 2222222")
+    }
+}
+
+test "parse_toolchains_buck accepts loads and named rules and rejects custom code" {
+    let valid = """
+    # toolchain config
+    load(":defs.bzl", "tc_a", alias_b = "tc_b")
+    load(
+        "@rules_blood//buck2:toolchain.bzl",
+        "blood_toolchain_download",
+    )
+
+    blood_toolchain_download(
+        name = "blood",
+        platform = "macos-arm64" if host_info().os.is_macos else "linux-x86_64",
+    )
+    """
+    let parsed = wsu.buck2.parse_toolchains_buck(valid)?
+    assert parsed.loads.len() == 2
+    assert parsed.loads[0].bzl_path == ":defs.bzl"
+    assert parsed.loads[0].items.len() == 2
+    assert parsed.rules.len() == 1
+    assert parsed.rules[0].name == "blood"
+
+    assert (try wsu.buck2.parse_toolchains_buck("def helper():\n    pass\n")).is_err()
+    assert (try wsu.buck2.parse_toolchains_buck("X = 1\n")).is_err()
+    assert (try wsu.buck2.parse_toolchains_buck("if True:\n    blood_toolchain(name = \"x\")\n")).is_err()
+    assert (try wsu.buck2.parse_toolchains_buck("unnamed_rule(foo = \"bar\")\n")).is_err()
+}
+
+test "toolchains BUCK merges loads rewrites relative paths deduplicates and preserves manual lines" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-buck2-tc-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, ".buckconfig"), wsu.buck2.starter_buckconfig())?
+        std.sys.Fs.make_dir_all(std.path.join(root, "toolchains"))?
+        std.sys.write_text(std.path.join(root, "toolchains/BUCK"), "# hand-written header\n")?
+
+        let repo_a = std.path.join(root, "repo-a")
+        std.sys.Fs.make_dir_all(std.path.join(repo_a, "tests/toolchains"))?
+        std.sys.write_text(std.path.join(repo_a, ".buckconfig"), "[cells]\nrepo_a = .\ntoolchains = tests/toolchains\n")?
+        std.sys.write_text(std.path.join(repo_a, "tests/toolchains/BUCK"), """
+        load(":local.bzl", "tc_rule")
+        load("@rules_blood//buck2:toolchain.bzl", "blood_toolchain_download")
+
+        tc_rule(name = "tc_a")
+        blood_toolchain_download(name = "blood")
+        """)?
+
+        let repo_b = std.path.join(root, "repo-b")
+        std.sys.Fs.make_dir_all(std.path.join(repo_b, "toolchains"))?
+        std.sys.write_text(std.path.join(repo_b, "BUCK"), "")?
+        std.sys.write_text(std.path.join(repo_b, "toolchains/BUCK"), """
+        load("@rules_blood//buck2:toolchain.bzl", "blood_toolchain_download")
+
+        blood_toolchain_download(name = "blood", version = "0.0.21")
+        """)?
+
+        let repo_c = std.path.join(root, "repo-c")
+        std.sys.Fs.make_dir_all(std.path.join(repo_c, "toolchains"))?
+        std.sys.write_text(std.path.join(repo_c, "BUCK"), "")?
+        std.sys.write_text(std.path.join(repo_c, "toolchains/BUCK"), "CUSTOM = True\n")?
+
+        let res_a = wsu.buck2.add_to_workspace(root, "repo-a")?
+        assert res_a.warnings.is_empty()
+        let res_b = wsu.buck2.add_to_workspace(root, "repo-b")?
+        assert res_b.warnings.len() == 1
+        assert res_b.warnings[0].contains("blood")
+        let res_c = wsu.buck2.add_to_workspace(root, "repo-c")?
+        assert res_c.warnings.len() == 1
+        assert res_c.warnings[0].contains("skipping auto-merge")
+
+        let merged = std.sys.Fs.read_text(std.path.join(root, "toolchains/BUCK"))?
+        assert merged.contains("# hand-written header\n")
+        assert merged.contains("# wsu:start\n")
+        assert merged.contains("load(\"@repo_a//tests/toolchains:local.bzl\", \"tc_rule\")\n")
+        assert std.text.count(merged, "blood_toolchain_download(name = \"blood\"") == 1
+        assert !merged.contains("0.0.21")
+        assert merged.contains("# wsu:end\n")
+
+        let _ = wsu.buck2.remove_from_workspace(root, "repo-a")?
+        let _ = wsu.buck2.remove_from_workspace(root, "repo-b")?
+        let _ = wsu.buck2.remove_from_workspace(root, "repo-c")?
+        let after_all = std.sys.Fs.read_text(std.path.join(root, "toolchains/BUCK"))?
+        assert after_all == "# hand-written header\n"
+    }
+}
+
+test "existing cells section is reused instead of adding repositories" {
+    let initial = "[cells]\nroot = .\n"
+
+    let added = wsu.buck2.add_override_to_content(initial, "lib_a", "lib-a")
+    assert !added.contains("[repositories]")
+    assert added.contains("lib_a = lib-a\n")
+
+    let removed = wsu.buck2.remove_override_from_content(added, "lib-a")
+    assert removed == initial
+}
+
+test "preserves comments and trailing blanks between sections" {
+    let initial = """
+    ; workspace config
+    [repositories]
+    root = .
+
+    [build]
+    execution_platforms = //:platforms
+
+    """
+    let added = wsu.buck2.add_override_to_content(initial, "mod_a", "mod-a")
+    assert added == """
+    ; workspace config
+    [repositories]
+    root = .
+    # wsu:local:mod_a
+    mod_a = mod-a
+
+    [build]
+    execution_platforms = //:platforms
+
+    """
+
+    let removed = wsu.buck2.remove_override_from_content(added, "mod-a")
+    assert removed == initial
+}
+
+test "filesystem add creates buckroot and remove clears custom cell name" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-buck2-fs-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let pkg_dir = std.path.join(root, "core-repo")
+        std.sys.Fs.make_dir_all(pkg_dir)?
+        std.sys.write_text(
+            std.path.join(pkg_dir, ".buckconfig"),
+            """
+            [repositories]
+            root = .
+            acme_core = .
+
+            """,
+        )?
+        assert wsu.buck2.is_repo(root, "core-repo")
+        let outcome = wsu.buck2.add_to_workspace(root, "core-repo")?
+        assert outcome.cell_name == "acme_core"
+        assert std.sys.Fs.exists(std.path.join(root, ".buckroot"))?
+        assert !wsu.buck2.workspace_overrides(root)?.is_empty()
+
+        let _ = wsu.buck2.remove_from_workspace(root, "core-repo")?
+        assert wsu.buck2.workspace_overrides(root)?.is_empty()
+    }
+}
+
+test "remove cleans detector spec and ignore while reporting remaining hand-written refs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-buck2-leftovers-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let config_path = std.path.join(tmp.path(), ".buckconfig")
+        std.sys.write_text(config_path, """
+            [cells]
+            root = .
+            # wsu:local:rules_blood
+            rules_blood = rules-blood
+            letter_games = letter-games
+            toolchains = letter-games/toolchains
+
+            [parser]
+            target_platform_detector_spec = target:root//...->prelude//:default target:letter_games//...->prelude//:default
+
+            [project]
+            ignore = .git, letter-games/.git
+            """)?
+
+        let .Some(result) = wsu.buck2.remove_from_workspace(tmp.path(), "letter-games")? else {
+            assert false
+            return
+        }
+
+        assert result.leftovers == ["toolchains"]
+        let config = std.sys.Fs.read_text(config_path)?
+        assert !config.contains("letter_games = ")
+        assert !config.contains("target:letter_games//")
+        assert !config.contains("letter-games/.git")
+        assert config.contains("# wsu:local:rules_blood\nrules_blood = rules-blood\n")
+        assert wsu.buck2.remove_from_workspace(tmp.path(), "letter-games")? is .None
+    }
+}
+
+test "remove keeps a cell that shares the name but points elsewhere" {
+    let content = """
+    [cells]
+    root = .
+    my_lib = vendor/my_lib
+
+    """
+
+    assert wsu.buck2.remove_override_from_content(content, "my-lib") == content
+}
+
+test "add takes over a hand-written entry for the same directory" {
+    let content = """
+    [cells]
+    root = .
+    my_lib = ./my-lib/
+
+    """
+
+    let added = wsu.buck2.add_override_to_content(content, "my_lib", "my-lib")
+
+    assert added == """
+    [cells]
+    root = .
+    # wsu:local:my_lib
+    my_lib = my-lib
+
+    """
+}
+
+test "remove ignores bare wsu:original marker line without panicking" {
+    let content = """
+    [cells]
+    root = .
+    # wsu:original:
+    # wsu:local:my_lib
+    my_lib = my-lib
+
+    """
+
+    let removed = wsu.buck2.remove_override_from_content(content, "my-lib")
+
+    assert removed == """
+    [cells]
+    root = .
+    # wsu:original:
+
+    """
+}

@@ -1,0 +1,238 @@
+namespace wsu.workspace
+
+/// Filename marking the root of a `wsu` workspace directory.
+pub const MARKER_FILE: str = ".wsu.toml"
+
+/// Workspace metadata stored in `.wsu.toml` at the workspace root.
+@derive(Eq, Show)
+pub struct WorkspaceConfig {
+    pub vcs: str = "git"
+}
+
+/// Formats `config` as a minimal human-readable `.wsu.toml` file.
+pub fn format_config(config: WorkspaceConfig) -> str {
+    "vcs = \"${config.vcs}\"\n"
+}
+
+/// Parses `.wsu.toml` content into a `WorkspaceConfig`, defaulting `vcs` to `"git"` when omitted.
+pub fn parse_config(content: str) -> WorkspaceConfig {
+    let vcs = "git"
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim()
+        if line.is_empty() {
+            continue
+        }
+        let .Some(eq) = find_unquoted_byte(line, '=') else {
+            continue
+        }
+        let key = line[0..eq].trim()
+        let raw_val = line[(eq + 1)..line.len()].trim()
+        if key == "vcs" {
+            let value = (unquote_toml_str(raw_val) ?? raw_val.clone()).trim()
+            if !value.is_empty() {
+                vcs = move value
+            }
+        }
+    }
+    WorkspaceConfig { vcs }
+}
+
+/// Reads and parses `<root>/.wsu.toml`.
+pub fn read_config(root: str) -> WorkspaceConfig needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    parse_config(read_text(std.path.join(root, MARKER_FILE))?)
+}
+
+/// Writes `config` to `<root>/.wsu.toml`.
+pub fn write_config(root: str, config: WorkspaceConfig) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    write_text(std.path.join(root, MARKER_FILE), format_config(config))?
+}
+
+/// Walks upward from `start_dir` (or the current directory when empty) to find the nearest ancestor containing `.wsu.toml`.
+pub fn find_workspace_root(start_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let base = if start_dir.is_empty() { "." } else { start_dir }
+    let dir = (try std.sys.Fs.resolve(base)).ok() ?? return .None
+    while true {
+        if path_exists(std.path.join(dir, MARKER_FILE)) {
+            return .Some(move dir)
+        }
+        if std.path.is_root(dir) {
+            break
+        }
+        let .Ok(parent) = (try std.path.parent(dir)) else {
+            break
+        }
+        if parent.is_empty() || parent == dir {
+            break
+        }
+        dir = move parent
+    }
+    .None
+}
+
+/// Lists sorted names of immediate non-hidden child directories of `root` that contain a `.git` entry.
+/// Matching any `.git` entry handles both standalone clones (`.git/` directory) and linked worktrees (`.git` file).
+pub fn list_child_git_repos(root: str) -> Vec<str> needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let entries = try {
+        std.sys.Fs.list(root)?
+    } catch {
+        e => fail wsu.error.from_io("failed to list workspace directory '$root'", e)
+    }
+    let repos: Vec<str> = []
+    for entry in entries {
+        if entry.kind != std.sys.FileKind.Dir || entry.name.starts_with(".") {
+            continue
+        }
+        let git_entry = std.path.join(std.path.join(root, entry.name), ".git")
+        if path_exists(git_entry) {
+            repos.push(entry.name.clone())
+        }
+    }
+    repos.sort_by({ a, b => std.text.cmp(a, b) })
+    repos
+}
+
+/// Returns true when `path` exists.
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// Reads a UTF-8 text file.
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail wsu.error.msg("failed to read '$path': ${kind.message()}")
+        std.Malformed { .. } => fail wsu.error.msg("invalid UTF-8 in '$path'")
+    }
+}
+
+/// Reads a UTF-8 text file, or returns "" when it does not exist.
+pub fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    if path_exists(path) { read_text(path)? } else { "" }
+}
+
+/// Replaces the contents of a text file.
+pub fn write_text(path: str, text: str) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        e => fail wsu.error.from_io("failed to write '$path'", e)
+    }
+}
+
+/// Creates one directory, whose parent must exist.
+pub fn create_dir(path: str) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    try {
+        std.sys.Fs.create_dir(path)?
+    } catch {
+        e => fail wsu.error.from_io("failed to create directory '$path'", e)
+    }
+}
+
+/// Recursively removes a directory tree at `path`.
+pub fn remove_tree(path: str) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        e => fail wsu.error.from_io("failed to remove '$path'", e)
+    }
+}
+
+/// Normalizes a relative workspace path by trimming whitespace, leading `./`, and trailing `/`.
+pub fn normalize_rel_path(path: str) -> str {
+    let trimmed = path.trim()
+    let start: u64 = 0
+    while trimmed[start..trimmed.len()].starts_with("./") {
+        start += 2
+    }
+    let end = std.text.rskip_bytes(trimmed, trimmed.len(), { b => b == '/' })
+    if start < end { trimmed[start..end].clone() } else { "" }
+}
+
+/// Lowercases `raw`, replaces characters other than letters, digits and `punctuation` with `_`, and trims it to
+/// start with a letter and end with a letter or digit. Returns `fallback` when nothing is left.
+pub fn sanitize_name(raw: str, punctuation: str, fallback: str) -> str {
+    let cleaned = std.text.Builder.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = std.text.ascii_lower(raw.byte(i))
+        let is_allowed = std.text.is_ascii_alnum(b) || std.bytes.of_str(punctuation).contains(b)
+        cleaned.push_byte(if b < 128 && is_allowed { b } else { '_' })
+    }
+    let name = cleaned.finish()
+    let start = std.text.skip_bytes(name, 0, { b => !std.text.is_ascii_lower(b) })
+    let end = std.text.rskip_bytes(name, name.len(), { b => !std.text.is_ascii_alnum(b) })
+    if start < end { name[start..end].clone() } else { fallback.clone() }
+}
+
+/// Strips an unquoted trailing `#` comment from a TOML line.
+pub fn strip_toml_comment(line: str) -> str {
+    match find_unquoted_byte(line, '#') {
+        .Some(i) => line[0..i].clone()
+        .None => line.clone()
+    }
+}
+
+/// Finds the first index of `target` in `s` outside single- and double-quoted TOML strings.
+pub fn find_unquoted_byte(s: str, target: u8) -> Option<u64> {
+    let quote: u8 = 0
+    let escaped = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if quote == '"' && b == '\\' {
+            escaped = true
+            continue
+        }
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+        } else if b == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Decodes a TOML literal (`'...'`) or basic escaped (`"..."`) string value.
+pub fn unquote_toml_str(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.len() < 2 {
+        return .None
+    }
+    if trimmed.starts_with("'") && trimmed.ends_with("'") {
+        return .Some(trimmed[1..(trimmed.len() - 1)].clone())
+    }
+    if !trimmed.starts_with("\"") || !trimmed.ends_with("\"") {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    let end = trimmed.len() - 1
+    while i < end {
+        let b = trimmed.byte(i)
+        if b == '\\' && i + 1 < end {
+            i += 1
+            let esc = trimmed.byte(i)
+            match esc {
+                'n' => out.push_byte('\n')
+                't' => out.push_byte('\t')
+                'r' => out.push_byte('\r')
+                '"' => out.push_byte('"')
+                '\\' => out.push_byte('\\')
+                _ => out.push_byte(esc)
+            }
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}

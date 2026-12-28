@@ -1,0 +1,1312 @@
+namespace wsu.buck2
+
+priv const BUCKCONFIG: str = ".buckconfig"
+priv const BUCKROOT: str = ".buckroot"
+priv const TOOLCHAINS_BUCK: str = "toolchains/BUCK"
+priv const CELLS_SECTION: str = "cells"
+/// Older name of `[cells]`, which Buck2 still reads when there is no `[cells]`.
+priv const REPOSITORIES_SECTION: str = "repositories"
+priv const CELL_ALIASES_SECTION: str = "cell_aliases"
+priv const EXTERNAL_CELLS_SECTION: str = "external_cells"
+priv const EXTERNAL_CELL_PREFIX: str = "external_cell_"
+priv const PARSER_SECTION: str = "parser"
+priv const DETECTOR_SPEC_KEY: str = "target_platform_detector_spec"
+priv const PROJECT_SECTION: str = "project"
+priv const IGNORE_KEY: str = "ignore"
+// Reversible comment markers embedded in `.buckconfig` and `toolchains/BUCK` so `wsu` can
+// distinguish its managed entries from hand-written config and cleanly restore overwritten pins on remove:
+//   `# wsu:local:<cell>`       — cell entry pointing to a local workspace checkout
+//   `# wsu:external:<cell>`    — transitive `[external_cells]` / `[external_cell_<cell>]` entry imported from a member repo
+//   `# wsu:original:<line>`    — prior `[cells]` line commented out when promoted to a local override
+//   `# wsu:remote-cell:<line>` — prior `[external_cells]` line commented out while overridden locally
+//   `# wsu:start` .. `# wsu:end` — managed block inside `toolchains/BUCK`
+priv const MANAGED_START: str = "# wsu:start"
+priv const MANAGED_END: str = "# wsu:end"
+priv const LOCAL_MARKER: str = "# wsu:local:"
+priv const EXTERNAL_MARKER: str = "# wsu:external:"
+priv const ORIGINAL_MARKER: str = "# wsu:original:"
+priv const REMOTE_CELL_MARKER: str = "# wsu:remote-cell:"
+
+/// A cell in the workspace `.buckconfig` that points at a local directory.
+@derive(Eq, Show)
+pub struct Buck2Override {
+    pub cell_name: str
+    pub path: str
+    /// Whether `wsu` added the entry.
+    pub managed: bool
+}
+
+/// Outcome of wiring a Buck2 repository into the workspace.
+@derive(Eq, Show)
+pub struct WireResult {
+    pub cell_name: str
+    pub warnings: Vec<str>
+}
+
+/// Outcome of unwiring a Buck2 repository from the workspace.
+@derive(Eq, Show)
+pub struct UnwireResult {
+    pub leftovers: Vec<str>
+    pub warnings: Vec<str>
+}
+
+/// Starter `.buckconfig` written by `wsu init`.
+/// Sets up the root/toolchains/prelude cells, bundled Buck2 prelude, default host platform, and `.git` ignore.
+pub fn starter_buckconfig() -> str {
+    """
+    [cells]
+    root = .
+    toolchains = toolchains
+    prelude = prelude
+    none = none
+
+    [external_cells]
+    prelude = bundled
+
+    [cell_aliases]
+    config = prelude
+    ovr_config = prelude
+    fbcode = none
+    fbsource = none
+    fbcode_macros = none
+    buck = none
+
+    [parser]
+    target_platform_detector_spec = target:root//...->prelude//platforms:default
+
+    [build]
+    execution_platforms = prelude//platforms:default
+
+    [project]
+    ignore = .git
+
+    """
+}
+
+/// Returns true when `<root>/<repo_name>` contains `.buckconfig`, `.buckroot`, `BUCK`, or `BUCK.v2`.
+pub fn is_repo(root: str, repo_name: str) -> bool needs { std.sys.Fs } {
+    let directory = std.path.join(root, repo_name)
+    [BUCKCONFIG, BUCKROOT, "BUCK", "BUCK.v2"].any({ file => wsu.workspace.path_exists(std.path.join(directory, file)) })
+}
+
+/// Returns the cells in `<root>/.buckconfig` that point at local repository directories.
+pub fn workspace_overrides(root: str) -> Vec<Buck2Override> needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    parse_workspace_overrides(wsu.workspace.read_text_or_empty(std.path.join(root, BUCKCONFIG))?)
+}
+
+/// Wires `<root>/<repo_name>` into `<root>/.buckconfig` (and `toolchains/BUCK` when applicable).
+/// Strips previously imported external pins, records the local cell override, updates platform
+/// detector and ignore lists, re-syncs transitive external pins, and re-merges `toolchains/BUCK`.
+pub fn add_to_workspace(
+    root: str,
+    repo_name: str,
+) -> WireResult needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let repo_dir = std.path.join(root, repo_name)
+    let repo_config = wsu.workspace.read_text_or_empty(std.path.join(repo_dir, BUCKCONFIG))?
+    let cell_name = parse_self_cell_name(repo_config) ?? sanitize_cell_name(repo_name)
+    let config_path = std.path.join(root, BUCKCONFIG)
+    if !wsu.workspace.path_exists(config_path) {
+        wsu.workspace.write_text(std.path.join(root, BUCKROOT), "")?
+    }
+    let root_config = wsu.workspace.read_text_or_empty(config_path)?
+    let updated = add_override_to_content(strip_managed_external_cells(root_config), cell_name, repo_name)
+    updated = update_detector_spec_for_add(updated, cell_name)
+    updated = update_ignore_for_add(updated, repo_name, repo_config)
+    let warnings: Vec<str> = []
+    let local_cells = parse_workspace_overrides(updated)
+    let target_repo = wsu.workspace.normalize_rel_path(repo_name)
+    updated = sync_external_cells(root, updated, local_cells, .Some(target_repo.clone()), mut warnings)?
+    wsu.workspace.write_text(config_path, updated)?
+    sync_toolchains_buck(root, updated, local_cells, .Some(target_repo), mut warnings)?
+    WireResult { cell_name, warnings }
+}
+
+/// Removes cells pointing at `repo_name` from `<root>/.buckconfig` and recomputes workspace wiring.
+/// Restores any shadowed remote pins still needed by remaining repos and returns `.None` if nothing pointed at `repo_name`.
+pub fn remove_from_workspace(
+    root: str,
+    repo_name: str,
+) -> Option<UnwireResult> needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let config_path = std.path.join(root, BUCKCONFIG)
+    let content = wsu.workspace.read_text_or_empty(config_path)?
+    let cells = cells_at_path(parse_lines(content), repo_name)
+    if cells.is_empty() {
+        return .None
+    }
+    let updated = remove_override_from_content(strip_managed_external_cells(content), repo_name)
+    updated = update_detector_spec_for_remove(updated, cells)
+    updated = update_ignore_for_remove(updated, repo_name)
+    let warnings: Vec<str> = []
+    let local_cells = parse_workspace_overrides(updated)
+    updated = sync_external_cells(root, updated, local_cells, .None, mut warnings)?
+    wsu.workspace.write_text(config_path, updated)?
+    sync_toolchains_buck(root, updated, local_cells, .None, mut warnings)?
+    .Some(UnwireResult {
+        leftovers: settings_referring_to(updated, cells, repo_name)
+        warnings
+    })
+}
+
+/// Normalizes a name into a valid Buck2 cell identifier matching `[a-z][a-z0-9_]*`.
+pub fn sanitize_cell_name(raw: str) -> str {
+    wsu.workspace.sanitize_name(raw, "_", "cell")
+}
+
+/// Returns the name a `.buckconfig` gives its own cell: `<cell> = .`, or else an alias `<cell> = root`.
+pub fn parse_self_cell_name(content: str) -> Option<str> {
+    let alias: Option<str> = .None
+    for line in parse_lines(content) {
+        if is_self_entry(line) {
+            if line.section != CELL_ALIASES_SECTION {
+                return .Some(sanitize_cell_name(line.key))
+            }
+            if alias is .None {
+                alias = .Some(sanitize_cell_name(line.key))
+            }
+        }
+    }
+    alias
+}
+
+/// Returns the cells in `.buckconfig` content that point at local repository directories.
+pub fn parse_workspace_overrides(content: str) -> Vec<Buck2Override> {
+    let lines = parse_lines(content)
+    let overrides: Vec<Buck2Override> = []
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        let is_external = lines.any({ other => other.section == EXTERNAL_CELLS_SECTION && other.key == line.key })
+        if !is_cell_entry(line) || is_external || is_builtin_cell(line) || wsu.workspace.normalize_rel_path(line.value) == "." {
+            continue
+        }
+        let managed = i > 0 && lines[i - 1].text == "$LOCAL_MARKER${line.key}"
+        overrides.push(Buck2Override { cell_name: line.key.clone(), path: line.value.clone(), managed })
+    }
+    overrides
+}
+
+/// Points `cell_name` at `repo_name`, keeping any entry it replaces in a comment.
+pub fn add_override_to_content(content: str, cell_name: str, repo_name: str) -> str {
+    let lines = parse_lines(ensure_cells_section(remove_override_from_content(content, repo_name)))
+    let has_cells = lines.any({ line => line.section == CELLS_SECTION })
+    let section = if has_cells { CELLS_SECTION } else { REPOSITORIES_SECTION }
+    let section_end: u64 = 0
+    let is_replacing = false
+    for i in 0..lines.len() {
+        if lines[i].section == section && !lines[i].text.trim().is_empty() {
+            section_end = i
+            is_replacing = is_replacing || lines[i].key == cell_name
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        let is_replaced = line.section == section && line.key == cell_name
+        if is_replaced {
+            out.push("$ORIGINAL_MARKER${line.text.trim()}")
+        } else if line.section == EXTERNAL_CELLS_SECTION && line.key == cell_name {
+            out.push("$REMOTE_CELL_MARKER${line.text.trim()}")
+        } else {
+            out.push(line.text.clone())
+        }
+        if is_replaced || (i == section_end && !is_replacing) {
+            out.push("$LOCAL_MARKER$cell_name")
+            out.push("$cell_name = $repo_name")
+        }
+    }
+    join_lines(out)
+}
+
+/// Removes the cells that point at `repo_name` and restores the entries they replaced.
+pub fn remove_override_from_content(content: str, repo_name: str) -> str {
+    let lines = parse_lines(content)
+    let cells = cells_at_path(lines, repo_name)
+    if cells.is_empty() {
+        return content.clone()
+    }
+    let out: Vec<str> = []
+    for line in lines {
+        if points_at(line, repo_name) {
+            if !out.is_empty() && out[out.len() - 1] == "$LOCAL_MARKER${line.key}" {
+                out.truncate(out.len() - 1)
+            }
+            if !out.is_empty() && uncomment(out[out.len() - 1], ORIGINAL_MARKER, [line.key.clone()]) is .Some(original) {
+                out.truncate(out.len() - 1)
+                out.push(move original)
+            }
+        } else {
+            out.push(uncomment(line.text, REMOTE_CELL_MARKER, cells) ?? line.text.clone())
+        }
+    }
+    join_lines(out)
+}
+
+/// A remote external cell declaration (`[external_cells]` plus its `[external_cell_<name>]` properties).
+priv struct ExternalCellPin {
+    cell_name: str
+    kind: str
+    placeholder: str
+    props: Vec<(str, str)>
+}
+
+/// Strips `# wsu:external:*` entries and `[external_cell_*]` sections previously imported by `wsu`.
+pub fn strip_managed_external_cells(content: str) -> str {
+    let lines = parse_lines(content)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.text.starts_with(EXTERNAL_MARKER) && i + 1 < lines.len() {
+            let next = lines[i + 1].clone()
+            if next.text.trim().starts_with("[$EXTERNAL_CELL_PREFIX") {
+                let section_name = next.section.clone()
+                i += 2
+                while i < lines.len() && lines[i].section == section_name {
+                    i += 1
+                }
+                continue
+            }
+            i += 2
+            continue
+        }
+        out.push(line.text.clone())
+        i += 1
+    }
+    while !out.is_empty() && out[out.len() - 1].trim().is_empty() {
+        out.truncate(out.len() - 1)
+    }
+    join_lines(out)
+}
+
+/// Imports transitive `[external_cells]` pins from local repos into the workspace `.buckconfig`.
+/// Skips cells already satisfied by a local checkout, keeps the existing pin on version conflicts, and emits a warning.
+priv fn sync_external_cells(
+    root: str,
+    content: str,
+    local_cells: Vec<Buck2Override>,
+    only_warn_for: Option<str>,
+    mut warnings: Vec<str>,
+) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let local_names: Vec<str> = []
+    for entry in local_cells {
+        local_names.push(entry.cell_name.clone())
+    }
+    let existing = parse_external_pins(content)
+    let to_import: Vec<ExternalCellPin> = []
+    for entry in local_cells {
+        let rel = wsu.workspace.normalize_rel_path(entry.path)
+        let cfg_path = std.path.join(std.path.join(root, rel), BUCKCONFIG)
+        if !wsu.workspace.path_exists(cfg_path) {
+            continue
+        }
+        let repo_cfg = wsu.workspace.read_text(cfg_path)?
+        for pin in parse_external_pins(repo_cfg) {
+            if is_reserved_cell_name(pin.cell_name) || pin.cell_name == entry.cell_name || local_names.contains(pin.cell_name) {
+                continue
+            }
+            if find_pin(existing, pin.cell_name) is .Some(prev) {
+                if !pins_match(prev, pin) && should_warn_repo(only_warn_for, rel) {
+                    warnings.push("external cell '${pin.cell_name}' in '$rel' differs from workspace .buckconfig (keeping existing pin)")
+                }
+                continue
+            }
+            existing.push(clone_pin(pin))
+            to_import.push(clone_pin(pin))
+        }
+    }
+    if to_import.is_empty() {
+        return content.clone()
+    }
+    insert_external_pins(content, to_import)
+}
+
+/// Extracts all `[external_cells]` entries, their `[cells]` placeholders, and `[external_cell_<name>]` settings.
+priv fn parse_external_pins(content: str) -> Vec<ExternalCellPin> {
+    let lines = parse_lines(content)
+    let pins: Vec<ExternalCellPin> = []
+    for line in lines {
+        if line.section != EXTERNAL_CELLS_SECTION || line.key.is_empty() {
+            continue
+        }
+        let placeholder = line.key.clone()
+        for cell_line in lines {
+            if is_cell_entry(cell_line) && cell_line.key == line.key {
+                placeholder = cell_line.value.clone()
+                break
+            }
+        }
+        let prop_section = "$EXTERNAL_CELL_PREFIX${line.key}"
+        let props: Vec<(str, str)> = []
+        for prop_line in lines {
+            if prop_line.section == prop_section && !prop_line.key.is_empty() {
+                props.push((prop_line.key.clone(), prop_line.value.clone()))
+            }
+        }
+        pins.push(ExternalCellPin {
+            cell_name: line.key.clone()
+            kind: line.value.clone()
+            placeholder
+            props
+        })
+    }
+    pins
+}
+
+priv fn find_pin(pins: Vec<ExternalCellPin>, name: str) -> Option<ExternalCellPin> {
+    for pin in pins {
+        if pin.cell_name == name {
+            return .Some(clone_pin(pin))
+        }
+    }
+    .None
+}
+
+priv fn clone_pin(pin: ExternalCellPin) -> ExternalCellPin {
+    let props: Vec<(str, str)> = []
+    for p in pin.props {
+        props.push((p.0.clone(), p.1.clone()))
+    }
+    ExternalCellPin {
+        cell_name: pin.cell_name.clone()
+        kind: pin.kind.clone()
+        placeholder: pin.placeholder.clone()
+        props
+    }
+}
+
+priv fn pins_match(a: ExternalCellPin, b: ExternalCellPin) -> bool {
+    if a.kind != b.kind || a.props.len() != b.props.len() {
+        return false
+    }
+    for prop in a.props {
+        if !b.props.any({ other => other.0 == prop.0 && other.1 == prop.1 }) {
+            return false
+        }
+    }
+    true
+}
+
+/// Inserts `pins` into `[cells]`, `[external_cells]`, and `[external_cell_<name>]` tagged with `# wsu:external:`.
+priv fn insert_external_pins(content: str, pins: Vec<ExternalCellPin>) -> str {
+    let lines = parse_lines(ensure_cells_section(content))
+    let has_cells = lines.any({ line => line.section == CELLS_SECTION })
+    let cells_section = if has_cells { CELLS_SECTION } else { REPOSITORIES_SECTION }
+    let cells_end = section_last_nonblank(lines, cells_section)
+    let has_ext_section = lines.any({ line => line.section == EXTERNAL_CELLS_SECTION })
+    let ext_end: Option<u64> = if has_ext_section { section_last_nonblank(lines, EXTERNAL_CELLS_SECTION) } else { .None }
+    let pin_anchor = last_external_cell_section_end(lines)
+    if pin_anchor is .None {
+        pin_anchor = ext_end
+    }
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        out.push(lines[i].text.clone())
+        if cells_end is .Some(end_idx) && i == end_idx {
+            for pin in pins {
+                out.push("$EXTERNAL_MARKER${pin.cell_name}")
+                out.push("${pin.cell_name} = ${pin.placeholder}")
+            }
+        }
+        if ext_end is .Some(end_idx) && i == end_idx {
+            for pin in pins {
+                out.push("$EXTERNAL_MARKER${pin.cell_name}")
+                out.push("${pin.cell_name} = ${pin.kind}")
+            }
+        }
+        if pin_anchor is .Some(anchor_idx) && i == anchor_idx {
+            append_external_pin_sections(mut out, pins)
+        }
+    }
+    if !has_ext_section {
+        if !out.is_empty() && !out[out.len() - 1].trim().is_empty() {
+            out.push("")
+        }
+        out.push("[$EXTERNAL_CELLS_SECTION]")
+        for pin in pins {
+            out.push("$EXTERNAL_MARKER${pin.cell_name}")
+            out.push("${pin.cell_name} = ${pin.kind}")
+        }
+        append_external_pin_sections(mut out, pins)
+    }
+    join_lines(out)
+}
+
+priv fn append_external_pin_sections(mut out: Vec<str>, pins: Vec<ExternalCellPin>) {
+    for pin in pins {
+        if pin.props.is_empty() {
+            continue
+        }
+        out.push("")
+        out.push("$EXTERNAL_MARKER${pin.cell_name}")
+        out.push("[$EXTERNAL_CELL_PREFIX${pin.cell_name}]")
+        for prop in pin.props {
+            out.push("${prop.0} = ${prop.1}")
+        }
+    }
+}
+
+priv fn section_last_nonblank(lines: Vec<Line>, section: str) -> Option<u64> {
+    let idx: Option<u64> = .None
+    for i in 0..lines.len() {
+        if lines[i].section == section && !lines[i].text.trim().is_empty() {
+            idx = .Some(i)
+        }
+    }
+    idx
+}
+
+priv fn last_external_cell_section_end(lines: Vec<Line>) -> Option<u64> {
+    let idx: Option<u64> = .None
+    for i in 0..lines.len() {
+        if lines[i].section.starts_with(EXTERNAL_CELL_PREFIX) && !lines[i].text.trim().is_empty() {
+            idx = .Some(i)
+        }
+    }
+    idx
+}
+
+/// Ensures `target:<cell_name>//...->prelude//platforms:default` is in `[parser] target_platform_detector_spec`.
+pub fn update_detector_spec_for_add(content: str, cell_name: str) -> str {
+    let current = section_key_value(content, PARSER_SECTION, DETECTOR_SPEC_KEY) ?? ""
+    let tokens = std.text.split_whitespace(current)
+    if tokens.is_empty() {
+        tokens.push("target:root//...->prelude//platforms:default")
+    }
+    let prefix = "target:$cell_name//"
+    if !tokens.any({ t => t.starts_with(prefix) }) {
+        tokens.push("${prefix}...->prelude//platforms:default")
+    }
+    set_section_key(content, PARSER_SECTION, DETECTOR_SPEC_KEY, .Some(std.text.join(tokens, " ")))
+}
+
+/// Removes `target:<cell>//...` entries for `cells` from `[parser] target_platform_detector_spec`.
+pub fn update_detector_spec_for_remove(content: str, cells: Vec<str>) -> str {
+    let .Some(current) = section_key_value(content, PARSER_SECTION, DETECTOR_SPEC_KEY) else {
+        return content.clone()
+    }
+    let kept: Vec<str> = []
+    for token in std.text.split_whitespace(current) {
+        if !cells.any({ cell => token.starts_with("target:$cell//") }) {
+            kept.push(token.clone())
+        }
+    }
+    let updated: Option<str> = if kept.is_empty() { .None } else { .Some(std.text.join(kept, " ")) }
+    set_section_key(content, PARSER_SECTION, DETECTOR_SPEC_KEY, updated)
+}
+
+/// Adds `<repo>/.git` and any entries from `<repo>/.buckconfig` `[project] ignore` to `[project] ignore`.
+pub fn update_ignore_for_add(content: str, repo_name: str, repo_buckconfig: str) -> str {
+    let repo = wsu.workspace.normalize_rel_path(repo_name)
+    let desired: Vec<str> = ["$repo/.git"]
+    if section_key_value(repo_buckconfig, PROJECT_SECTION, IGNORE_KEY) is .Some(repo_ignore) {
+        for raw in repo_ignore.split(",") {
+            let clean = wsu.workspace.normalize_rel_path(raw)
+            if !clean.is_empty() && clean != ".git" {
+                let prefixed = "$repo/$clean"
+                if !desired.contains(prefixed) {
+                    desired.push(move prefixed)
+                }
+            }
+        }
+    }
+    let entries: Vec<str> = []
+    if section_key_value(content, PROJECT_SECTION, IGNORE_KEY) is .Some(existing) {
+        for raw in existing.split(",") {
+            let clean = raw.trim()
+            if !clean.is_empty() {
+                entries.push(move clean)
+            }
+        }
+    }
+    for item in desired {
+        let norm = wsu.workspace.normalize_rel_path(item)
+        if !entries.any({ e => wsu.workspace.normalize_rel_path(e) == norm }) {
+            entries.push(item.clone())
+        }
+    }
+    set_section_key(content, PROJECT_SECTION, IGNORE_KEY, .Some(std.text.join(entries, ", ")))
+}
+
+/// Removes `<repo>/.git` and `<repo>/*` entries from `[project] ignore`.
+pub fn update_ignore_for_remove(content: str, repo_name: str) -> str {
+    let .Some(existing) = section_key_value(content, PROJECT_SECTION, IGNORE_KEY) else {
+        return content.clone()
+    }
+    let repo = wsu.workspace.normalize_rel_path(repo_name)
+    let kept: Vec<str> = []
+    for raw in existing.split(",") {
+        let clean = raw.trim()
+        let norm = wsu.workspace.normalize_rel_path(clean)
+        if !clean.is_empty() && norm != repo && !norm.starts_with("$repo/") {
+            kept.push(move clean)
+        }
+    }
+    let updated: Option<str> = if kept.is_empty() { .None } else { .Some(std.text.join(kept, ", ")) }
+    set_section_key(content, PROJECT_SECTION, IGNORE_KEY, updated)
+}
+
+priv fn section_key_value(content: str, section: str, key: str) -> Option<str> {
+    for line in parse_lines(content) {
+        if line.section == section && line.key == key {
+            return .Some(line.value.clone())
+        }
+    }
+    .None
+}
+
+/// Updates or removes `key` inside `[section]`, creating the section on insert or pruning it if left empty on delete.
+priv fn set_section_key(content: str, section: str, key: str, value: Option<str>) -> str {
+    let lines = parse_lines(content)
+    let has_section = lines.any({ l => l.section == section })
+    if !has_section {
+        let .Some(v) = value else {
+            return content.clone()
+        }
+        let out: Vec<str> = []
+        for l in lines {
+            out.push(l.text.clone())
+        }
+        if !out.is_empty() && !out[out.len() - 1].trim().is_empty() {
+            out.push("")
+        }
+        out.push("[$section]")
+        out.push("$key = $v")
+        return join_lines(out)
+    }
+    let has_key = lines.any({ l => l.section == section && l.key == key })
+    let section_end = section_last_nonblank(lines, section)
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if line.section == section && line.key == key {
+            if value is .Some(v) {
+                out.push("$key = $v")
+            }
+        } else {
+            out.push(line.text.clone())
+            if !has_key && section_end is .Some(end_idx) && i == end_idx {
+                if value is .Some(v) {
+                    out.push("$key = $v")
+                }
+            }
+        }
+    }
+    if value is .None {
+        // Drop empty section header left behind when its sole key was removed.
+        let pruned: Vec<str> = []
+        let j: u64 = 0
+        while j < out.len() {
+            if out[j].trim() == "[$section]" {
+                let next = j + 1
+                while next < out.len() && out[next].trim().is_empty() {
+                    next += 1
+                }
+                if next == out.len() || out[next].trim().starts_with("[") {
+                    if !pruned.is_empty() && pruned[pruned.len() - 1].trim().is_empty() {
+                        pruned.truncate(pruned.len() - 1)
+                    }
+                    j = next
+                    continue
+                }
+            }
+            pruned.push(out[j].clone())
+            j += 1
+        }
+        return join_lines(pruned)
+    }
+    join_lines(out)
+}
+
+/// A single imported symbol inside a Starlark `load(...)` call.
+@derive(Eq, Show)
+pub struct LoadItem {
+    pub alias: Option<str>
+    pub symbol: str
+}
+
+/// A top-level Starlark `load(bzl_path, ...)` call.
+@derive(Eq, Show)
+pub struct LoadStmt {
+    pub bzl_path: str
+    pub items: Vec<LoadItem>
+}
+
+/// A top-level named rule call in `toolchains/BUCK`.
+@derive(Eq, Show)
+pub struct RuleCall {
+    pub func: str
+    pub name: str
+    pub raw_text: str
+    pub canonical: str
+}
+
+/// Parsed top-level `load(...)` statements and named rule calls from a `toolchains/BUCK` file.
+@derive(Eq, Show)
+pub struct ParsedToolchains {
+    pub loads: Vec<LoadStmt>
+    pub rules: Vec<RuleCall>
+}
+
+priv struct ToolchainsSource {
+    repo_rel: str
+    cell_name: str
+    tc_dir: str
+    rel_file: str
+    content: str
+}
+
+priv fn should_warn_repo(only_warn_for: Option<str>, repo_rel: str) -> bool {
+    match only_warn_for {
+        .Some(target) => target == repo_rel
+        .None => true
+    }
+}
+
+priv fn cell_entry_value(content: str, key: str) -> Option<str> {
+    if section_key_value(content, CELLS_SECTION, key) is .Some(v) {
+        return .Some(v)
+    }
+    section_key_value(content, REPOSITORIES_SECTION, key)
+}
+
+/// Rebuilds the `# wsu:start` .. `# wsu:end` managed block in root `toolchains/BUCK` from all local repos.
+/// Skips custom `[cells] toolchains` paths and warns without modifying files that contain non-declarative Starlark.
+priv fn sync_toolchains_buck(
+    root: str,
+    root_config: str,
+    local_cells: Vec<Buck2Override>,
+    only_warn_for: Option<str>,
+    mut warnings: Vec<str>,
+) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    if cell_entry_value(root_config, "toolchains") is .Some(tc) && wsu.workspace.normalize_rel_path(tc) != "toolchains" {
+        return
+    }
+    let sources: Vec<ToolchainsSource> = []
+    for entry in local_cells {
+        let rel = wsu.workspace.normalize_rel_path(entry.path)
+        let repo_dir = std.path.join(root, rel)
+        let repo_cfg = wsu.workspace.read_text_or_empty(std.path.join(repo_dir, BUCKCONFIG))?
+        if find_repo_toolchains_file(root, rel, repo_cfg) is .Some((tc_dir, tc_rel)) {
+            let content = wsu.workspace.read_text(std.path.join(root, tc_rel))?
+            sources.push(ToolchainsSource {
+                repo_rel: rel
+                cell_name: entry.cell_name.clone()
+                tc_dir
+                rel_file: tc_rel
+                content
+            })
+        }
+    }
+    let root_tc_path = std.path.join(root, TOOLCHAINS_BUCK)
+    let root_exists = wsu.workspace.path_exists(root_tc_path)
+    if !root_exists && sources.is_empty() {
+        return
+    }
+    let existing_tc = if root_exists { wsu.workspace.read_text(root_tc_path)? } else { "" }
+    let merged = merge_toolchains_buck(existing_tc, sources, only_warn_for, mut warnings)
+    let tc_dir = std.path.join(root, "toolchains")
+    if !wsu.workspace.path_exists(tc_dir) {
+        try {
+            std.sys.Fs.make_dir_all(tc_dir)?
+        } catch {
+            e => fail wsu.error.from_io("failed to create '$tc_dir'", e)
+        }
+    }
+    wsu.workspace.write_text(root_tc_path, merged)?
+}
+
+/// Locates a repo's `toolchains/BUCK` using its `[cells] toolchains` path (defaulting to `toolchains/BUCK`).
+priv fn find_repo_toolchains_file(
+    root: str,
+    repo_rel: str,
+    repo_config: str,
+) -> Option<(str, str)> needs { std.sys.Fs } {
+    let configured = cell_entry_value(repo_config, "toolchains")
+    let tc_dir = match configured {
+        .Some(v) => {
+            let norm = wsu.workspace.normalize_rel_path(v)
+            if norm == "." { "" } else { norm }
+        }
+        .None => "toolchains"
+    }
+    let rel_in_repo = if tc_dir.is_empty() { "BUCK" } else { "$tc_dir/BUCK" }
+    let full_rel = std.path.join(repo_rel, rel_in_repo)
+    if wsu.workspace.path_exists(std.path.join(root, full_rel)) {
+        .Some((tc_dir, full_rel))
+    } else {
+        .None
+    }
+}
+
+/// Merges `sources` into `existing` inside `# wsu:start` .. `# wsu:end`, preserving lines outside markers.
+pub fn merge_toolchains_buck(
+    existing: str,
+    sources: Vec<ToolchainsSource>,
+    only_warn_for: Option<str>,
+    mut warnings: Vec<str>,
+) -> str {
+    let (before, after) = split_managed_block(existing)
+    let outside = "${before.trim_end()}\n${after.trim()}"
+    let outside_loads: Vec<LoadStmt> = []
+    let outside_rules: Vec<RuleCall> = []
+    if (try parse_toolchains_buck(outside)) is .Ok(parsed_outside) {
+        outside_loads = parsed_outside.loads
+        outside_rules = parsed_outside.rules
+    }
+    let merged_loads: Vec<LoadStmt> = []
+    let merged_rules: Vec<RuleCall> = []
+    for source in sources {
+        let parsed = try {
+            parse_toolchains_buck(source.content)?
+        } catch {
+            wsu.error.WsuError { message } => {
+                if should_warn_repo(only_warn_for, source.repo_rel) {
+                    warnings.push("skipping auto-merge of '${source.rel_file}': $message")
+                }
+                continue
+            }
+        }
+        for load_stmt in parsed.loads {
+            let rewritten_path = rewrite_load_path(load_stmt.bzl_path, source.cell_name, source.tc_dir)
+            for item in load_stmt.items {
+                if !has_load_item(outside_loads, rewritten_path, item) {
+                    add_load_item(mut merged_loads, rewritten_path, item)
+                }
+            }
+        }
+        for rule in parsed.rules {
+            if find_rule(outside_rules, rule.name) is .Some(prev) {
+                if prev.canonical != rule.canonical && should_warn_repo(only_warn_for, source.repo_rel) {
+                    warnings.push("toolchain target '${rule.name}' in '${source.rel_file}' differs from workspace toolchains/BUCK (keeping existing)")
+                }
+                continue
+            }
+            if find_rule(merged_rules, rule.name) is .Some(prev) {
+                if prev.canonical != rule.canonical && should_warn_repo(only_warn_for, source.repo_rel) {
+                    warnings.push("duplicate toolchain target '${rule.name}' in '${source.rel_file}' conflicts with existing definition (keeping existing)")
+                }
+                continue
+            }
+            merged_rules.push(rule.clone())
+        }
+    }
+    render_toolchains_buck(before, render_managed_toolchains(merged_loads, merged_rules), after)
+}
+
+/// Parses a `toolchains/BUCK` file containing only comments, top-level `load(...)`, and named rule calls.
+/// Rejects arbitrary Starlark statements (`def`, `if`, assignments, etc.) so custom toolchain files are skipped safely.
+pub fn parse_toolchains_buck(src: str) -> ParsedToolchains fails { wsu.error.WsuError } {
+    let loads: Vec<LoadStmt> = []
+    let rules: Vec<RuleCall> = []
+    let i: u64 = 0
+    while i < src.len() {
+        i = skip_space_and_comments(src, i)
+        if i >= src.len() {
+            break
+        }
+        if !is_ident_start(src.byte(i)) {
+            fail wsu.error.msg("unsupported top-level syntax")
+        }
+        let name_end = std.text.skip_bytes(src, i, { b => is_ident_byte(b) })
+        let func = src[i..name_end].clone()
+        if is_starlark_keyword(func) {
+            fail wsu.error.msg("unsupported top-level statement '$func'")
+        }
+        let open = std.text.skip_bytes(src, name_end, { b => b == ' ' || b == '\t' })
+        let .Some(close) = find_closing_paren(src, open) else {
+            fail wsu.error.msg("expected top-level call for '$func'")
+        }
+        let tail = std.text.skip_bytes(src, close + 1, { b => b == ' ' || b == '\t' || b == '\r' })
+        if tail < src.len() && src.byte(tail) == ';' {
+            tail = std.text.skip_bytes(src, tail + 1, { b => b == ' ' || b == '\t' || b == '\r' })
+        }
+        if tail < src.len() && src.byte(tail) == '#' {
+            tail = std.text.skip_bytes(src, tail, { b => b != '\n' })
+        }
+        if tail < src.len() && src.byte(tail) != '\n' {
+            fail wsu.error.msg("unexpected trailing syntax after '$func(...)'")
+        }
+        let call_end = if tail < src.len() && src.byte(tail) == '\n' { tail + 1 } else { tail }
+        if func == "load" {
+            loads.push(parse_load_call(src, open + 1, close)?)
+        } else {
+            let name = parse_rule_name_arg(src, open + 1, close)
+            if name.is_empty() {
+                fail wsu.error.msg("top-level call '$func' has no string 'name' argument")
+            }
+            let raw_text = src[i..(close + 1)].trim()
+            let canonical = canonicalize_starlark(raw_text)
+            rules.push(RuleCall { func, name, raw_text, canonical })
+        }
+        i = call_end
+    }
+    ParsedToolchains { loads, rules }
+}
+
+/// Parses the arguments of a top-level `load("...", "sym", alias = "sym")` statement.
+priv fn parse_load_call(src: str, start: u64, end: u64) -> LoadStmt fails { wsu.error.WsuError } {
+    let slices = split_top_level_args(src, start, end)
+    if slices.len() < 2 {
+        fail wsu.error.msg("load() requires a module path and at least one symbol")
+    }
+    let bzl_path = parse_single_string_span(src, slices[0].0, slices[0].1)
+        ?? fail wsu.error.msg("load() first argument must be a string literal")
+    let items: Vec<LoadItem> = []
+    for k in 1..slices.len() {
+        let s = skip_space_and_comments_bounded(src, slices[k].0, slices[k].1)
+        let e = rskip_space_and_comments_bounded(src, s, slices[k].1)
+        if parse_single_string_span(src, s, e) is .Some(sym) {
+            items.push(LoadItem { alias: .None, symbol: move sym })
+            continue
+        }
+        if s < e && is_ident_start(src.byte(s)) {
+            let id_end = std.text.skip_bytes(src, s, { b => is_ident_byte(b) })
+            let eq = skip_space_and_comments_bounded(src, id_end, e)
+            if eq < e && src.byte(eq) == '=' {
+                let sym = parse_single_string_span(src, eq + 1, e)
+                    ?? fail wsu.error.msg("unsupported alias value in load()")
+                items.push(LoadItem { alias: .Some(src[s..id_end].clone()), symbol: move sym })
+                continue
+            }
+        }
+        fail wsu.error.msg("unsupported argument in load()")
+    }
+    LoadStmt { bzl_path, items }
+}
+
+priv fn parse_single_string_span(src: str, start: u64, end: u64) -> Option<str> {
+    let s = skip_space_and_comments_bounded(src, start, end)
+    let e = rskip_space_and_comments_bounded(src, s, end)
+    let literal = scan_string(src, s) ?? return .None
+    if literal.end == e { .Some(move literal.value) } else { .None }
+}
+
+/// Splits a parenthesized argument list on top-level commas while skipping strings, comments, and nested brackets.
+priv fn split_top_level_args(src: str, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let slices: Vec<(u64, u64)> = []
+    let arg_start = start
+    let i = start
+    let depth: u64 = 0
+    while i < end {
+        let after_ignored = skip_comment_or_string(src, i)
+        if after_ignored > i {
+            i = after_ignored
+            continue
+        }
+        if depth == 0 && src.byte(i) == ',' {
+            if !has_non_comment_content(src, arg_start, i) {
+                arg_start = i + 1
+                i += 1
+                continue
+            }
+            slices.push((arg_start, i))
+            arg_start = i + 1
+            i += 1
+            continue
+        }
+        depth = depth_after(src.byte(i), depth)
+        i += 1
+    }
+    if has_non_comment_content(src, arg_start, end) {
+        slices.push((arg_start, end))
+    }
+    slices
+}
+
+priv fn has_non_comment_content(src: str, start: u64, end: u64) -> bool {
+    skip_space_and_comments_bounded(src, start, end) < end
+}
+
+/// Extracts the string literal passed to the top-level `name = "..."` keyword argument of a rule call.
+priv fn parse_rule_name_arg(src: str, start: u64, end: u64) -> str {
+    let i = start
+    let depth: u64 = 0
+    while i < end {
+        let after_ignored = skip_comment_or_string(src, i)
+        if after_ignored > i {
+            i = after_ignored
+            continue
+        }
+        if depth > 0 || !is_ident_start(src.byte(i)) {
+            depth = depth_after(src.byte(i), depth)
+            i += 1
+            continue
+        }
+        let name_end = std.text.skip_bytes(src, i, { b => is_ident_byte(b) })
+        let equals = skip_space_and_comments_bounded(src, name_end, end)
+        if equals < end && src.byte(equals) == '=' {
+            let value_start = skip_space_and_comments_bounded(src, equals + 1, end)
+            if scan_string(src, value_start) is .Some(literal) {
+                if src[i..name_end] == "name" {
+                    return literal.value
+                }
+                i = literal.end
+                continue
+            }
+        }
+        i = name_end
+    }
+    ""
+}
+
+/// Rewrites repo-relative `:file.bzl` and `//pkg:file.bzl` load paths to cell-qualified `@<cell>//...` labels
+/// so merged `load(...)` calls remain valid from the root `toolchains/BUCK`.
+priv fn rewrite_load_path(bzl_path: str, cell_name: str, tc_dir: str) -> str {
+    if bzl_path.starts_with(":") {
+        if tc_dir.is_empty() {
+            "@$cell_name//$bzl_path"
+        } else {
+            "@$cell_name//$tc_dir$bzl_path"
+        }
+    } else if bzl_path.starts_with("//") {
+        "@$cell_name$bzl_path"
+    } else {
+        bzl_path.clone()
+    }
+}
+
+priv fn has_load_item(loads: Vec<LoadStmt>, bzl_path: str, item: LoadItem) -> bool {
+    for stmt in loads {
+        if stmt.bzl_path == bzl_path && stmt.items.contains(item) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn add_load_item(mut loads: Vec<LoadStmt>, bzl_path: str, item: LoadItem) {
+    for i in 0..loads.len() {
+        if loads[i].bzl_path == bzl_path {
+            if !loads[i].items.contains(item) {
+                loads[i].items.push(item.clone())
+            }
+            return
+        }
+    }
+    loads.push(LoadStmt { bzl_path: bzl_path.clone(), items: [item.clone()] })
+}
+
+priv fn find_rule(rules: Vec<RuleCall>, name: str) -> Option<RuleCall> {
+    for rule in rules {
+        if rule.name == name {
+            return .Some(rule.clone())
+        }
+    }
+    .None
+}
+
+/// Splits `toolchains/BUCK` into the hand-written text before `# wsu:start` and after `# wsu:end`.
+priv fn split_managed_block(content: str) -> (str, str) {
+    let start = content.find(MANAGED_START) ?? content.len()
+    let end = content.find_from(MANAGED_END, start) ?? content.len()
+    if end == content.len() {
+        return (content.clone(), "")
+    }
+    (content[0..start].clone(), content[(end + MANAGED_END.len())..content.len()].clone())
+}
+
+priv fn render_managed_toolchains(loads: Vec<LoadStmt>, rules: Vec<RuleCall>) -> str {
+    let parts: Vec<str> = []
+    if !loads.is_empty() {
+        let load_lines: Vec<str> = []
+        for stmt in loads {
+            let args: Vec<str> = ["\"${stmt.bzl_path}\""]
+            for item in stmt.items {
+                args.push(match item.alias {
+                    .Some(alias) => "$alias = \"${item.symbol}\""
+                    .None => "\"${item.symbol}\""
+                })
+            }
+            load_lines.push("load(${std.text.join(args, ", ")})")
+        }
+        parts.push(std.text.join(load_lines, "\n"))
+    }
+    if !rules.is_empty() {
+        let rule_texts: Vec<str> = []
+        for rule in rules {
+            rule_texts.push(rule.raw_text.clone())
+        }
+        parts.push(std.text.join(rule_texts, "\n\n"))
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn render_toolchains_buck(before: str, managed: str, after: str) -> str {
+    let sections: Vec<str> = []
+    if !before.trim().is_empty() {
+        sections.push(before.trim_end())
+    }
+    if !managed.trim().is_empty() {
+        sections.push("""
+        $MANAGED_START
+        $managed
+        $MANAGED_END
+        """.trim_end())
+    }
+    if !after.trim().is_empty() {
+        sections.push(after.trim())
+    }
+    if sections.is_empty() { "" } else { "${std.text.join(sections, "\n\n")}\n" }
+}
+
+/// Normalizes whitespace/comments outside strings so formatting-only diffs compare equal.
+priv fn canonicalize_starlark(src: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let need_space = false
+    let prev_ident = false
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '#' {
+            i = std.text.skip_bytes(src, i, { c => c != '\n' })
+            need_space = true
+            continue
+        }
+        if std.text.is_ascii_space(b) {
+            need_space = true
+            i += 1
+            continue
+        }
+        if scan_string(src, i) is .Some(lit) {
+            for k in i..lit.end {
+                out.push(src.byte(k))
+            }
+            i = lit.end
+            need_space = false
+            prev_ident = false
+            continue
+        }
+        // Drop trailing comma before closing delimiter.
+        if (b == ')' || b == ']' || b == '}') && !out.is_empty() && out[out.len() - 1] == ',' {
+            out.truncate(out.len() - 1)
+        }
+        let cur_ident = is_ident_byte(b)
+        if need_space && prev_ident && cur_ident {
+            out.push(' ')
+        }
+        out.push(b)
+        need_space = false
+        prev_ident = cur_ident
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Returns the keys whose values name one of `cells` or a path inside `repo_name`.
+priv fn settings_referring_to(content: str, cells: Vec<str>, repo_name: str) -> Vec<str> {
+    let repo = wsu.workspace.normalize_rel_path(repo_name)
+    let settings: Vec<str> = []
+    for line in parse_lines(content) {
+        let words = std.text.split_whitespace(line.value.replace(",", " ").replace(":", " "))
+        let refers = words.any({ word =>
+            word == repo || word.starts_with("$repo/") || cells.any({ cell => word.starts_with("$cell//") })
+        })
+        if refers && !settings.contains(line.key) {
+            settings.push(line.key.clone())
+        }
+    }
+    settings
+}
+
+/// One line of a `.buckconfig` and its section. `key` and `value` are "" unless the line is `key = value`.
+priv struct Line {
+    text: str
+    section: str
+    key: str = ""
+    value: str = ""
+}
+
+/// Parses INI-style `.buckconfig` text into lines annotated with their current `[section]`, `key`, and `value`.
+priv fn parse_lines(content: str) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    let section = ""
+    for text in content.lines() {
+        let trimmed = text.trim()
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            section = trimmed[1..(trimmed.len() - 1)].trim()
+        }
+        let equals = trimmed.find("=") ?? 0
+        if equals == 0 || trimmed.starts_with("#") || trimmed.starts_with(";") {
+            lines.push(Line { text: text.clone(), section: section.clone() })
+            continue
+        }
+        lines.push(Line {
+            text: text.clone()
+            section: section.clone()
+            key: trimmed[0..equals].trim()
+            value: trimmed[(equals + 1)..trimmed.len()].trim()
+        })
+    }
+    lines
+}
+
+priv fn is_cell_entry(line: Line) -> bool {
+    !line.key.is_empty() && (line.section == CELLS_SECTION || line.section == REPOSITORIES_SECTION)
+}
+
+priv fn is_builtin_cell(line: Line) -> bool {
+    line.key == "root"
+        || line.key == "toolchains"
+        || (line.key == "none" && line.value == "none")
+        || (line.key == "prelude" && line.value == "prelude")
+}
+
+priv fn is_reserved_cell_name(name: str) -> bool {
+    name == "root" || name == "prelude" || name == "none" || name == "toolchains"
+}
+
+priv fn is_self_entry(line: Line) -> bool {
+    if line.key == "root" {
+        return false
+    }
+    (is_cell_entry(line) && wsu.workspace.normalize_rel_path(line.value) == ".")
+        || (line.section == CELL_ALIASES_SECTION && line.value == "root")
+}
+
+priv fn points_at(line: Line, repo_name: str) -> bool {
+    is_cell_entry(line)
+        && !is_builtin_cell(line)
+        && wsu.workspace.normalize_rel_path(line.value) == wsu.workspace.normalize_rel_path(repo_name)
+}
+
+priv fn cells_at_path(lines: Vec<Line>, repo_name: str) -> Vec<str> {
+    let cells: Vec<str> = []
+    for line in lines {
+        if points_at(line, repo_name) {
+            cells.push(line.key.clone())
+        }
+    }
+    cells
+}
+
+/// Returns the entry that `marker` comments out in `text` when it is for one of `cells`.
+priv fn uncomment(text: str, marker: str, cells: Vec<str>) -> Option<str> {
+    let entry = std.text.strip_prefix(text, marker) ?? return .None
+    let parsed = parse_lines(entry)
+    if parsed.is_empty() {
+        return .None
+    }
+    if cells.contains(parsed[0].key) { .Some(move entry) } else { .None }
+}
+
+priv fn ensure_cells_section(content: str) -> str {
+    let has_section = parse_lines(content).any({ line =>
+        line.section == CELLS_SECTION || line.section == REPOSITORIES_SECTION
+    })
+    if has_section {
+        return content.clone()
+    }
+    let existing = content.trim_end()
+    let separator = if existing.is_empty() { "" } else { "\n\n" }
+    "$existing$separator[$CELLS_SECTION]\nroot = .\n"
+}
+
+priv fn join_lines(lines: Vec<str>) -> str {
+    if lines.is_empty() { "" } else { "${std.text.join(lines, "\n")}\n" }
+}
+
+priv fn find_closing_paren(src: str, open: u64) -> Option<u64> {
+    if open >= src.len() || src.byte(open) != '(' {
+        return .None
+    }
+    let i = open
+    let depth: u64 = 0
+    while i < src.len() {
+        let after_ignored = skip_comment_or_string(src, i)
+        if after_ignored > i {
+            i = after_ignored
+            continue
+        }
+        depth = depth_after(src.byte(i), depth)
+        if depth == 0 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn depth_after(b: u8, depth: u64) -> u64 {
+    match b {
+        '(' | '[' | '{' => depth + 1
+        ')' | ']' | '}' if depth > 0 => depth - 1
+        _ => depth
+    }
+}
+
+priv fn skip_space_and_comments(src: str, start: u64) -> u64 {
+    skip_space_and_comments_bounded(src, start, src.len())
+}
+
+priv fn skip_space_and_comments_bounded(src: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && (std.text.is_ascii_space(src.byte(i)) || src.byte(i) == '#') {
+        i = if src.byte(i) == '#' { std.num.min(skip_comment_or_string(src, i), end) } else { i + 1 }
+    }
+    i
+}
+
+priv fn rskip_space_and_comments_bounded(src: str, start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start && std.text.is_ascii_space(src.byte(e - 1)) {
+        e -= 1
+    }
+    e
+}
+
+priv fn skip_comment_or_string(src: str, i: u64) -> u64 {
+    if src.byte(i) == '#' {
+        return std.text.skip_bytes(src, i, { b => b != '\n' })
+    }
+    match scan_string(src, i) {
+        .Some(literal) => literal.end
+        .None => i
+    }
+}
+
+priv struct StringLiteral {
+    value: str
+    end: u64
+}
+
+/// Scans a single- or triple-quoted (optionally raw) Starlark string literal starting at `start`.
+priv fn scan_string(src: str, start: u64) -> Option<StringLiteral> {
+    let is_raw = start < src.len() && (src.byte(start) == 'r' || src.byte(start) == 'R')
+    let quote_start = if is_raw { start + 1 } else { start }
+    if quote_start >= src.len() || (src.byte(quote_start) != '"' && src.byte(quote_start) != '\'') {
+        return .None
+    }
+    let quote = src[quote_start..(quote_start + 1)].clone()
+    let triple_quote = quote.repeat(3)
+    let delimiter = if std.text.matches_at(src, quote_start, triple_quote) { move triple_quote } else { move quote }
+    let value = std.bytes.Bytes.new()
+    let i = quote_start + delimiter.len()
+    while i < src.len() {
+        if std.text.matches_at(src, i, delimiter) {
+            return .Some(StringLiteral { value: std.text.from_utf8_lossy(value), end: i + delimiter.len() })
+        }
+        if !is_raw && src.byte(i) == '\\' && i + 1 < src.len() {
+            i += 1
+        }
+        value.push_byte(src.byte(i))
+        i += 1
+    }
+    .None
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_'
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn is_starlark_keyword(ident: str) -> bool {
+    match ident {
+        "and" | "as" | "assert" | "break" | "class" | "continue" | "def" | "del" | "elif"
+        | "else" | "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda"
+        | "nonlocal" | "not" | "or" | "pass" | "raise" | "return" | "try" | "while" | "with"
+        | "yield" => true
+        _ => false
+    }
+}
