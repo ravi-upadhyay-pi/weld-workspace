@@ -1,9 +1,10 @@
 Initialize a new local workspace
 
-Usage: wsu init <NAME>
+Usage: wsu init [OPTIONS] <NAME>
 
 Arguments:
   <NAME>  Workspace directory name
 
 Options:
+      --but   Enable GitButler in repositories added to this workspace
   -h, --help  Print help

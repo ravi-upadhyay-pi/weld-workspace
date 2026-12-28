@@ -1,0 +1,139 @@
+namespace wsu.gitbutler_tests
+
+test "parse_status_json reads stacked branches and push hints" {
+    let json = """
+    {
+      "uncommittedChanges": [],
+      "stacks": [
+        {
+          "cliId": "s1",
+          "assignedChanges": [],
+          "branches": [
+            {
+              "cliId": "b1",
+              "name": "feat-login",
+              "commits": [],
+              "upstreamCommits": [],
+              "branchStatus": "completelyUnpushed"
+            },
+            {
+              "cliId": "b2",
+              "name": "feat-oauth",
+              "commits": [],
+              "upstreamCommits": [],
+              "branchStatus": "unpushedCommits"
+            }
+          ]
+        },
+        {
+          "cliId": "s2",
+          "assignedChanges": [],
+          "branches": [
+            {
+              "cliId": "b3",
+              "name": "fix-typos",
+              "commits": [],
+              "upstreamCommits": [],
+              "branchStatus": "nothingToPush"
+            },
+            {
+              "cliId": "b4",
+              "name": "gitbutler/workspace",
+              "commits": [],
+              "upstreamCommits": [],
+              "branchStatus": "integrated"
+            }
+          ]
+        }
+      ]
+    }
+    """
+
+    let .Some(branches) = wsu.gitbutler.parse_status_json(json) else {
+        assert false
+        return
+    }
+    assert branches == [
+        wsu.gitbutler.VirtualBranch { name: "feat-login", hint: .NoRemote }
+        wsu.gitbutler.VirtualBranch { name: "feat-oauth", hint: .Ahead }
+        wsu.gitbutler.VirtualBranch { name: "fix-typos", hint: .Pushed }
+    ]
+}
+
+test "parse_status_json handles flat branches shape empty stacks and invalid input" {
+    let flat_json = """
+    {
+      "branches": [
+        { "name": "feat-a", "applied": true },
+        { "name": "feat-b", "applied": false },
+        { "name": "feat-c", "inWorkspace": false },
+        { "name": "feat-d", "archived": true },
+        "feat-e"
+      ]
+    }
+    """
+    let .Some(flat) = wsu.gitbutler.parse_status_json(flat_json) else {
+        assert false
+        return
+    }
+    assert flat == [
+        wsu.gitbutler.VirtualBranch { name: "feat-a", hint: .Unknown }
+        wsu.gitbutler.VirtualBranch { name: "feat-e", hint: .Unknown }
+    ]
+
+    let empty = wsu.gitbutler.parse_status_json("{\"stacks\": []}")
+    assert empty == .Some([])
+
+    assert wsu.gitbutler.parse_status_json("not-json") is .None
+    assert wsu.gitbutler.parse_status_json("{\"unrelated\": 1}") is .None
+}
+
+test "parse_virtual_branches_toml matches workspace and applied non-archived branches" {
+    let toml = """
+    [default_target]
+    branchName = "main"
+
+    [branches.uuid-1]
+    id = "uuid-1"
+    in_workspace = true
+    name = "legacy-stack-name"
+
+    [[branches.uuid-1.heads]]
+    name = "feat-login"
+    archived = false
+
+    [[branches.uuid-1.heads]]
+    name = "old-archived"
+    archived = true
+
+    [branches."uuid.2"]
+    applied = true
+    name = 'feat-signup' # literal string with comment
+
+    [branches."uuid.2".ownership]
+    name = "must-not-override-branch-name"
+
+    [branches.uuid-3]
+    in_workspace = false
+    applied = false
+    name = "unapplied-branch"
+
+    [branches.uuid-4]
+    in_workspace = true
+    heads = [{ name = "inline-head", archived = false }, { name = "inline-old", archived = true }]
+
+    [branches.uuid-5]
+    in_workspace = true
+    name = "gitbutler/workspace"
+    """
+
+    let active = wsu.gitbutler.parse_virtual_branches_toml(toml)
+    assert active == ["feat-login", "feat-signup", "inline-head"]
+}
+
+test "clean_ref_name strips remote and local ref prefixes" {
+    assert wsu.gitbutler.clean_ref_name("refs/remotes/origin/main\n") == "main"
+    assert wsu.gitbutler.clean_ref_name("refs/remotes/upstream/feature/api") == "feature/api"
+    assert wsu.gitbutler.clean_ref_name("refs/heads/trunk") == "trunk"
+    assert wsu.gitbutler.clean_ref_name("main") == "main"
+}

@@ -10,7 +10,7 @@ Buck2 already has first-class support for seamlessly switching a dependency betw
 
 ## Building & Testing
 
-`wsu` needs only `git` at runtime.
+`wsu` needs only `git` at runtime (plus `but` when using `--but`).
 
 ```sh
 buck2 build //...
@@ -23,16 +23,33 @@ Run `wsu` with no arguments for `wsu status`, and `wsu help <command>` (or `wsu 
 
 | Command | What it does |
 |---|---|
-| `wsu init <name>` | Create a ready-to-build Buck2 workspace: a plain directory with `.wsu.toml`, `.buckconfig`, `.buckroot`, `toolchains/BUCK`, and `README.md`. |
+| `wsu init <name> [--but]` | Create a ready-to-build Buck2 workspace: a plain directory with `.wsu.toml`, `.buckconfig`, `.buckroot`, `toolchains/BUCK`, and `README.md`. With `--but`, writes `vcs = "but"` in `.wsu.toml` so `wsu add` clones with file-backed refs and initializes GitButler in each added repository. |
 | `wsu add <repo> -u <user> [--https]` | Clone `github.com/<user>/<repo>` into the workspace and wire it into the workspace Buck2 build. Uses SSH unless `--https` is given. |
 | `wsu add <url>` | The same for any Git URL or local path. |
-| `wsu remove <repo> [-f]` | Remove a repository and its Buck2 wiring from the workspace. Refuses if the checkout has uncommitted changes, stashes, or unpushed commits unless `--force` is given. |
+| `wsu remove <repo> [-f]` | Remove a repository and its Buck2 wiring from the workspace. Refuses if the checkout has uncommitted changes, stashes, unpushed commits, or unpushed GitButler virtual branches unless `--force` is given. |
 | `wsu status [-r <remote>]` | Show uncommitted files and branch state for every repository in the workspace. |
 | `wsu help [command]` | Show help for `wsu` or a subcommand. |
 
 Creating, renaming, and deleting remote repositories is done separately via GitHub or `gh`.
 
-In `wsu status`, `A` is ahead, `B` behind, `D` diverged, `S` synced, `N` not on the remote, and `*` marks the active branch. `[buck2:<cell>]` shows what each repository overrides, and `missing` marks a `wsu`-managed Buck2 override whose directory is not checked out.
+In `wsu status`, `A` is ahead, `B` behind, `D` diverged, `S` synced, `N` not on the remote, and `*` marks the active branch. `[buck2:<cell>]` shows what each repository overrides, and `missing` marks a `wsu`-managed Buck2 override whose directory is not checked out. When a repository is on `gitbutler/workspace`, `wsu status` hides the synthetic `gitbutler/workspace` branch and displays active virtual branches instead.
+
+### GitButler (`--but`) Workflow
+
+Initialize a workspace with `--but` to set `vcs = "but"` in `.wsu.toml` and use GitButler stacked branches inside each added repository:
+
+```sh
+wsu init my-ws --but
+cd my-ws
+wsu add my-lib -u alice          # clones with files ref format and runs `but setup` inside my-lib
+
+cd my-lib
+but branch new feat-api
+but commit -m "Add API"
+but branch new feat-ui -a feat-api
+but commit -m "Wire UI"
+but pr new                        # open stacked PRs for the stack
+```
 
 ## Workspace Integration
 

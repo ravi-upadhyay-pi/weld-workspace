@@ -1,0 +1,617 @@
+namespace wsu.gitbutler
+
+// GitButler checks out a synthetic `gitbutler/workspace` branch combining active virtual branches
+// on top of `gitbutler/target`; `wsu` hides both internal branches and surfaces the virtual branches instead.
+priv const WORKSPACE_BRANCH: str = "gitbutler/workspace"
+priv const TARGET_BRANCH: str = "gitbutler/target"
+
+/// Push state reported by `but status --json` when available.
+@derive(Copy, Eq, Show)
+pub enum PushHint {
+    Unknown
+    Pushed
+    Ahead
+    NoRemote
+}
+
+/// An active virtual branch in a GitButler workspace.
+@derive(Eq, Show)
+pub struct VirtualBranch {
+    pub name: str
+    pub hint: PushHint = .Unknown
+}
+
+/// Active branches resolved for a repository checked out on `gitbutler/workspace`.
+@derive(Eq, Show)
+pub enum WorkspaceBranches {
+    Virtual { branches: Vec<VirtualBranch> }
+    Target { name: str }
+    None
+}
+
+/// Returns true when `branch` is GitButler's synthetic workspace branch.
+pub fn is_workspace_branch(branch: str) -> bool {
+    branch == WORKSPACE_BRANCH
+}
+
+/// Returns true when `branch` is an internal GitButler branch that `wsu` hides.
+pub fn is_internal_branch(branch: str) -> bool {
+    branch == WORKSPACE_BRANCH || branch == TARGET_BRANCH
+}
+
+/// Returns true when the workspace `.wsu.toml` configures `vcs = "but"`.
+pub fn is_workspace_enabled(workspace_root: str) -> bool needs { std.sys.Fs } {
+    match (try wsu.workspace.read_config(workspace_root)) {
+        .Ok(config) => config.vcs == "but"
+        .Err(_) => false
+    }
+}
+
+/// Verifies and initializes GitButler inside a newly cloned repository by running `but setup`.
+/// In `but` 0.23+, `but setup` is a fast no-op that still confirms `but` is installed on `PATH`.
+pub fn setup_repo(
+    repo: wsu.process.ExecEnv,
+    repo_name: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    try {
+        let _ = wsu.process.run(repo, "but", ["setup"])?
+    } catch {
+        wsu.error.WsuError { message } => fail wsu.error.msg(
+            "failed to initialize GitButler in '$repo_name' (workspace uses vcs = \"but\" in .wsu.toml; ensure 'but' is installed on PATH): $message",
+        )
+    }
+}
+
+/// Resolves the active branches for a repository checked out on `gitbutler/workspace`.
+/// Prefers `but status --json`, falls back to `<git-dir>/gitbutler/virtual_branches.toml`,
+/// and finally resolves the configured or default target branch.
+pub fn workspace_branches(
+    repo: wsu.process.ExecEnv,
+) -> WorkspaceBranches needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if wsu.process.try_run(repo, "but", ["status", "--json"]) is .Some(json_text) {
+        if parse_status_json(json_text) is .Some(branches) {
+            if !branches.is_empty() {
+                return .Virtual { branches: move branches }
+            }
+            return target_fallback(repo)
+        }
+    }
+    if read_virtual_branches_toml(repo) is .Some(names) && !names.is_empty() {
+        let branches: Vec<VirtualBranch> = []
+        for name in names {
+            branches.push(VirtualBranch { name: name.clone(), hint: .Unknown })
+        }
+        return .Virtual { branches: move branches }
+    }
+    target_fallback(repo)
+}
+
+/// Counts active virtual branches with unpushed state that lack unpushed commits in `refs/heads`.
+pub fn unpushed_virtual_branch_count(
+    repo: wsu.process.ExecEnv,
+) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Virtual { branches } = workspace_branches(repo) else {
+        return 0
+    }
+    let count: u64 = 0
+    for vb in branches {
+        let head_ref = "refs/heads/${vb.name}"
+        let has_local_unpushed = match wsu.process.try_run(repo, "git", ["rev-list", head_ref, "--not", "--remotes"]) {
+            .Some(commits) => !commits.trim().is_empty()
+            .None => false
+        }
+        if has_local_unpushed {
+            continue
+        }
+        let is_unpushed = match vb.hint {
+            .Pushed => false
+            .Ahead | .NoRemote => true
+            .Unknown => !has_remote_branch(repo, vb.name)
+        }
+        if is_unpushed {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Returns true when any remote has a branch named `branch`.
+pub fn has_remote_branch(
+    repo: wsu.process.ExecEnv,
+    branch: str,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let refs = wsu.process.try_run(repo, "git", ["for-each-ref", "--format=%(refname)", "refs/remotes/*/$branch"]) ?? ""
+    !refs.trim().is_empty()
+}
+
+/// Resolves the GitButler target branch from `gitbutler.project.targetref`, `origin/HEAD`, or `main`/`master`.
+pub fn target_branch(repo: wsu.process.ExecEnv) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if wsu.process.try_run(repo, "git", ["config", "--get", "gitbutler.project.targetref"]) is .Some(target_ref) {
+        let cleaned = clean_ref_name(target_ref)
+        if !cleaned.is_empty() {
+            return .Some(move cleaned)
+        }
+    }
+    if wsu.process.try_run(repo, "git", ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]) is .Some(sym) {
+        let cleaned = clean_ref_name(sym)
+        if !cleaned.is_empty() {
+            return .Some(move cleaned)
+        }
+    }
+    if wsu.process.try_run(repo, "git", ["show-ref", "--verify", "--quiet", "refs/heads/main"]) is .Some(_) {
+        return .Some("main")
+    }
+    if wsu.process.try_run(repo, "git", ["show-ref", "--verify", "--quiet", "refs/heads/master"]) is .Some(_) {
+        return .Some("master")
+    }
+    .None
+}
+
+/// Strips `refs/remotes/<remote>/` or `refs/heads/` from a ref name.
+pub fn clean_ref_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    if (try std.text.strip_prefix(trimmed, "refs/remotes/")) is .Ok(rest) {
+        if (try rest.find("/")) is .Ok(slash) {
+            return rest[(slash + 1)..rest.len()].clone()
+        }
+        return rest
+    }
+    if (try std.text.strip_prefix(trimmed, "refs/heads/")) is .Ok(rest) {
+        return rest
+    }
+    trimmed
+}
+
+/// Parses `but status --json` output into active virtual branches.
+/// Returns `.None` when `text` is invalid JSON or lacks recognized stack/branch fields.
+pub fn parse_status_json(text: str) -> Option<Vec<VirtualBranch>> {
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    let found: Vec<VirtualBranch> = []
+    if root.is_object() {
+        let recognized = false
+        if root.get("stacks") is .Some(stacks) && stacks.is_array() {
+            recognized = true
+            collect_stacks_json(stacks, mut found)
+        }
+        if root.get("appliedStacks") is .Some(stacks) && stacks.is_array() {
+            recognized = true
+            collect_stacks_json(stacks, mut found)
+        }
+        if root.get("branches") is .Some(branches) && branches.is_array() {
+            recognized = true
+            collect_branches_json(branches, mut found)
+        }
+        if !recognized {
+            return .None
+        }
+    } else if root.is_array() {
+        collect_stacks_json(root, mut found)
+    } else {
+        return .None
+    }
+    .Some(dedupe_and_sort_vbranches(found))
+}
+
+/// Extracts sorted active virtual branch names from `virtual_branches.toml` content.
+pub fn parse_virtual_branches_toml(content: str) -> Vec<str> {
+    let branches: Vec<TomlBranch> = []
+    let heads: Vec<TomlHead> = []
+    let section = TomlSection.None
+    for raw_line in content.lines() {
+        let line = wsu.workspace.strip_toml_comment(raw_line).trim()
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("[[") && line.ends_with("]]") {
+            let path = parse_dotted_keys(line[2..(line.len() - 2)])
+            if path.len() == 3 && path[0] == "branches" && path[2] == "heads" {
+                let _ = ensure_branch(mut branches, path[1])
+                heads.push(TomlHead { branch_id: path[1].clone() })
+                section = .Head { index: heads.len() - 1 }
+            } else {
+                section = .None
+            }
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            let path = parse_dotted_keys(line[1..(line.len() - 1)])
+            if path.len() == 2 && path[0] == "branches" {
+                let index = ensure_branch(mut branches, path[1])
+                section = .Branch { index }
+            } else {
+                section = .None
+            }
+            continue
+        }
+        let .Some(eq) = wsu.workspace.find_unquoted_byte(line, '=') else {
+            continue
+        }
+        let key = unquote_toml_key(line[0..eq].trim())
+        let value = line[(eq + 1)..line.len()].trim()
+        match section {
+            .Branch { index } => apply_branch_field(mut branches, mut heads, index, key, value)
+            .Head { index } => apply_head_field(mut heads, index, key, value)
+            .None => ()
+        }
+    }
+    let active: Vec<str> = []
+    for branch in branches {
+        if !branch.in_workspace && !branch.applied {
+            continue
+        }
+        let added_head = false
+        for head in heads {
+            if head.branch_id == branch.id && !head.archived && !head.name.is_empty() {
+                added_head = true
+                if !is_internal_branch(head.name) && !active.contains(head.name) {
+                    active.push(head.name.clone())
+                }
+            }
+        }
+        if !added_head && !branch.name.is_empty() && !is_internal_branch(branch.name) && !active.contains(branch.name) {
+            active.push(branch.name.clone())
+        }
+    }
+    active.sort_by({ a, b => std.text.cmp(a, b) })
+    active
+}
+
+priv fn target_fallback(repo: wsu.process.ExecEnv) -> WorkspaceBranches needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match target_branch(repo) {
+        .Some(name) => .Target { name: move name }
+        .None => .None
+    }
+}
+
+/// Reads `<git-dir>/gitbutler/virtual_branches.toml` as a fallback when `but` is absent or fails.
+priv fn read_virtual_branches_toml(repo: wsu.process.ExecEnv) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let raw_git_dir = (wsu.process.try_run(repo, "git", ["rev-parse", "--git-dir"]) ?? "").trim()
+    if raw_git_dir.is_empty() {
+        return .None
+    }
+    let git_dir = repo.path(raw_git_dir)
+    let vb_path = std.path.join(git_dir, "gitbutler/virtual_branches.toml")
+    let content = try {
+        std.sys.Fs.read_text(vb_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    .Some(parse_virtual_branches_toml(content))
+}
+
+/// Extracts active virtual branches from `stacks` / `appliedStacks` JSON arrays, handling nested `branches`/`heads` and flat entries.
+priv fn collect_stacks_json(stacks: std.json.DocNode, mut out: Vec<VirtualBranch>) {
+    for i in 0..stacks.len() {
+        let .Some(stack) = stacks.at(i) else {
+            continue
+        }
+        if stack.as_str() is .Some(name) {
+            push_vbranch_name(mut out, name, .Unknown)
+            continue
+        }
+        if !stack.is_object() || !is_active_node(stack) {
+            continue
+        }
+        let has_nested = false
+        if stack.get("branches") is .Some(branches) && branches.is_array() {
+            has_nested = true
+            collect_branches_json(branches, mut out)
+        }
+        if stack.get("heads") is .Some(heads) && heads.is_array() {
+            has_nested = true
+            collect_branches_json(heads, mut out)
+        }
+        if !has_nested {
+            if branch_from_node(stack) is .Some(vb) {
+                out.push(move vb)
+            }
+        }
+    }
+}
+
+priv fn collect_branches_json(arr: std.json.DocNode, mut out: Vec<VirtualBranch>) {
+    for i in 0..arr.len() {
+        let .Some(item) = arr.at(i) else {
+            continue
+        }
+        if item.as_str() is .Some(name) {
+            push_vbranch_name(mut out, name, .Unknown)
+            continue
+        }
+        if item.is_object() && is_active_node(item) {
+            if branch_from_node(item) is .Some(vb) {
+                out.push(move vb)
+            }
+        }
+    }
+}
+
+/// Returns false if a JSON stack or branch object is marked archived, unapplied, or outside the workspace.
+priv fn is_active_node(node: std.json.DocNode) -> bool {
+    if node.get("archived") is .Some(v) && v.as_bool() == .Some(true) {
+        return false
+    }
+    if node.get("applied") is .Some(v) && v.as_bool() == .Some(false) {
+        return false
+    }
+    if node.get("inWorkspace") is .Some(v) && v.as_bool() == .Some(false) {
+        return false
+    }
+    if node.get("in_workspace") is .Some(v) && v.as_bool() == .Some(false) {
+        return false
+    }
+    true
+}
+
+priv fn branch_from_node(node: std.json.DocNode) -> Option<VirtualBranch> {
+    let raw_name = str_field(node, "name") ?? str_field(node, "branchName") ?? return .None
+    let name = raw_name.trim()
+    if name.is_empty() || is_internal_branch(name) {
+        return .None
+    }
+    .Some(VirtualBranch { name: move name, hint: parse_push_hint(node) })
+}
+
+priv fn push_vbranch_name(mut out: Vec<VirtualBranch>, raw: str, hint: PushHint) {
+    let name = raw.trim()
+    if !name.is_empty() && !is_internal_branch(name) {
+        out.push(VirtualBranch { name: move name, hint })
+    }
+}
+
+/// Maps GitButler's JSON branch/push status strings (across camelCase and PascalCase variants) into `PushHint`.
+priv fn parse_push_hint(node: std.json.DocNode) -> PushHint {
+    let status = str_field(node, "branchStatus")
+        ?? str_field(node, "branch_status")
+        ?? str_field(node, "pushStatus")
+        ?? str_field(node, "status")
+        ?? return .Unknown
+    match status {
+        "nothingToPush" | "integrated" | "NothingToPush" | "Integrated" => .Pushed
+        "unpushedCommits"
+        | "unpushedCommitsRequiringForce"
+        | "UnpushedCommits"
+        | "UnpushedCommitsRequiringForce" => .Ahead
+        "completelyUnpushed" | "CompletelyUnpushed" => .NoRemote
+        _ => .Unknown
+    }
+}
+
+priv fn str_field(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(field) {
+        return field.as_str()
+    }
+    .None
+}
+
+/// Deduplicates virtual branches by name (preferring a known `PushHint` over `.Unknown`) and sorts alphabetically.
+priv fn dedupe_and_sort_vbranches(raw: Vec<VirtualBranch>) -> Vec<VirtualBranch> {
+    let result: Vec<VirtualBranch> = []
+    for item in raw {
+        if item.name.is_empty() || is_internal_branch(item.name) {
+            continue
+        }
+        let existing_idx: Option<u64> = .None
+        for i in 0..result.len() {
+            if result[i].name == item.name {
+                existing_idx = .Some(i)
+                break
+            }
+        }
+        match existing_idx {
+            .Some(idx) => {
+                if result[idx].hint == .Unknown && item.hint != .Unknown {
+                    result[idx] = VirtualBranch { name: item.name.clone(), hint: item.hint }
+                }
+            }
+            .None => result.push(VirtualBranch { name: item.name.clone(), hint: item.hint })
+        }
+    }
+    result.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    result
+}
+
+/// Parsed `[branches.<id>]` table from `virtual_branches.toml`.
+priv struct TomlBranch {
+    id: str
+    in_workspace: bool = false
+    applied: bool = false
+    name: str = ""
+}
+
+priv struct TomlHead {
+    branch_id: str
+    name: str = ""
+    archived: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum TomlSection {
+    None
+    Branch { index: u64 }
+    Head { index: u64 }
+}
+
+priv fn ensure_branch(mut branches: Vec<TomlBranch>, id: str) -> u64 {
+    for i in 0..branches.len() {
+        if branches[i].id == id {
+            return i
+        }
+    }
+    branches.push(TomlBranch { id: id.clone() })
+    branches.len() - 1
+}
+
+priv fn apply_branch_field(
+    mut branches: Vec<TomlBranch>,
+    mut heads: Vec<TomlHead>,
+    index: u64,
+    key: str,
+    value: str,
+) {
+    match key {
+        "in_workspace" => {
+            if parse_toml_bool(value) is .Some(flag) {
+                branches[index].in_workspace = flag
+            }
+        }
+        "applied" => {
+            if parse_toml_bool(value) is .Some(flag) {
+                branches[index].applied = flag
+            }
+        }
+        "name" => {
+            if wsu.workspace.unquote_toml_str(value) is .Some(name) {
+                branches[index].name = move name
+            }
+        }
+        "heads" => {
+            if value.starts_with("[") && value.ends_with("]") {
+                let branch_id = branches[index].id.clone()
+                parse_inline_heads(value[1..(value.len() - 1)], branch_id, mut heads)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn apply_head_field(mut heads: Vec<TomlHead>, index: u64, key: str, value: str) {
+    match key {
+        "name" => {
+            if wsu.workspace.unquote_toml_str(value) is .Some(name) {
+                heads[index].name = move name
+            }
+        }
+        "archived" => {
+            if parse_toml_bool(value) is .Some(flag) {
+                heads[index].archived = flag
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Parses inline TOML table arrays (`heads = [{ name = ..., archived = ... }]`) inside a `[branches.<id>]` section.
+priv fn parse_inline_heads(inner: str, branch_id: str, mut heads: Vec<TomlHead>) {
+    let i: u64 = 0
+    while i < inner.len() {
+        if inner.byte(i) != '{' {
+            i += 1
+            continue
+        }
+        let .Some(close) = find_closing_brace(inner, i) else {
+            break
+        }
+        let head = TomlHead { branch_id: branch_id.clone() }
+        for pair in split_unquoted(inner[(i + 1)..close], ',') {
+            if wsu.workspace.find_unquoted_byte(pair, '=') is .Some(eq) {
+                let k = unquote_toml_key(pair[0..eq].trim())
+                let v = pair[(eq + 1)..pair.len()].trim()
+                match k {
+                    "name" => {
+                        if wsu.workspace.unquote_toml_str(v) is .Some(name) {
+                            head.name = move name
+                        }
+                    }
+                    "archived" => {
+                        if parse_toml_bool(v) is .Some(flag) {
+                            head.archived = flag
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        heads.push(move head)
+        i = close + 1
+    }
+}
+
+priv fn find_closing_brace(s: str, open: u64) -> Option<u64> {
+    let quote: u8 = 0
+    let escaped = false
+    for i in (open + 1)..s.len() {
+        let b = s.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if quote == '"' && b == '\\' {
+            escaped = true
+            continue
+        }
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '}' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_dotted_keys(raw: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    for part in split_unquoted(raw, '.') {
+        let cleaned = unquote_toml_key(part.trim())
+        if !cleaned.is_empty() {
+            keys.push(move cleaned)
+        }
+    }
+    keys
+}
+
+/// Splits `s` on `sep` bytes outside TOML single- and double-quoted strings.
+priv fn split_unquoted(s: str, sep: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let quote: u8 = 0
+    let escaped = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if quote == '"' && b == '\\' {
+            escaped = true
+            continue
+        }
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+        } else if b == sep {
+            parts.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    parts.push(s[start..s.len()].clone())
+    parts
+}
+
+priv fn unquote_toml_key(raw: str) -> str {
+    wsu.workspace.unquote_toml_str(raw) ?? raw.clone()
+}
+
+priv fn parse_toml_bool(raw: str) -> Option<bool> {
+    match raw.trim() {
+        "true" => .Some(true)
+        "false" => .Some(false)
+        _ => .None
+    }
+}

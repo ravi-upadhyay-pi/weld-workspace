@@ -20,7 +20,8 @@ test "parses all subcommands and flag styles" {
     assert wsu.cli.parse_args(["status", "-r", "upstream"])? == wsu.cli.Command.Status { remote: "upstream" }
     assert wsu.cli.parse_args(["status", "--remote=fork"])? == wsu.cli.Command.Status { remote: "fork" }
 
-    assert wsu.cli.parse_args(["init", "ws"])? == wsu.cli.Command.Init { name: "ws" }
+    assert wsu.cli.parse_args(["init", "ws"])? == wsu.cli.Command.Init { name: "ws", but: false }
+    assert wsu.cli.parse_args(["init", "ws", "--but"])? == wsu.cli.Command.Init { name: "ws", but: true }
 
     assert wsu.cli.parse_args(["add", "my-lib", "-u", "alice"])?
         == wsu.cli.Command.Add { repo_name: "my-lib", url: "git@github.com:alice/my-lib.git" }
@@ -39,7 +40,8 @@ test "parses all subcommands and flag styles" {
 
     // Derived cli.Command also parses directly via cli.parse.
     assert cli.parse<wsu.cli.Cli>(["status", "-r", "upstream"])? == wsu.cli.Cli.Status { remote: "upstream" }
-    assert cli.parse<wsu.cli.Cli>(["init", "ws"])? == wsu.cli.Cli.Init { name: "ws" }
+    assert cli.parse<wsu.cli.Cli>(["init", "ws"])? == wsu.cli.Cli.Init { name: "ws", but: false }
+    assert cli.parse<wsu.cli.Cli>(["init", "ws", "--but"])? == wsu.cli.Cli.Init { name: "ws", but: true }
 }
 
 test "help and version flags work globally and per subcommand" {

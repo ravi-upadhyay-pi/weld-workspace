@@ -5,30 +5,164 @@ priv struct CapturedOutput {
     stderr: str
 }
 
-/// Builds an isolated `ExecEnv` with deterministic Git config and author metadata.
-priv fn test_exec(workdir: str) -> wsu.process.ExecEnv {
-    wsu.process.ExecEnv {
-        cwd: workdir.clone()
-        extra_env: [
-            wsu.process.EnvVar { key: "GIT_CONFIG_NOSYSTEM", value: "1" }
-            wsu.process.EnvVar { key: "GIT_CONFIG_GLOBAL", value: "/dev/null" }
-            wsu.process.EnvVar { key: "GIT_AUTHOR_NAME", value: "wsu-test" }
-            wsu.process.EnvVar { key: "GIT_AUTHOR_EMAIL", value: "wsu-test@example.com" }
-            wsu.process.EnvVar { key: "GIT_COMMITTER_NAME", value: "wsu-test" }
-            wsu.process.EnvVar { key: "GIT_COMMITTER_EMAIL", value: "wsu-test@example.com" }
-        ]
+/// Paths for an executable shell stub impersonating GitButler's `but` CLI during tests.
+priv struct FakeBut {
+    bin_dir: str
+    log_file: str
+    status_file: str
+}
+
+/// Writes an executable fake `but` script that logs invocations and replays `status.json` or simulated failures.
+priv fn setup_fake_but(base: str) -> FakeBut needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, wsu.error.WsuError } {
+    let root = std.path.join(base, "_fakebut")
+    let bin_dir = std.path.join(root, "bin")
+    std.sys.Fs.make_dir_all(bin_dir)?
+    let log_file = std.path.join(root, "but.log")
+    let status_file = std.path.join(root, "status.json")
+    let script = std.path.join(bin_dir, "but")
+    std.sys.write_text(
+        script,
+        r#"#!/usr/bin/env sh
+set -u
+LOG="${FAKE_BUT_LOG:-}"
+if [ -n "$LOG" ]; then
+  printf '%s|%s\n' "$(pwd)" "$*" >> "$LOG"
+fi
+case "${1:-}" in
+  status)
+    if [ "${FAKE_BUT_STATUS_FAIL:-0}" != "0" ]; then
+      echo "but status failed" >&2
+      exit 1
+    fi
+    cat "${FAKE_BUT_STATUS_FILE}"
+    ;;
+  setup)
+    if [ "${FAKE_BUT_SETUP_FAIL:-0}" != "0" ]; then
+      echo "but setup failed" >&2
+      exit 1
+    fi
+    ;;
+esac
+exit 0
+"#,
+    )?
+    let _ = wsu.process.run(wsu.process.ExecEnv { cwd: "" }, "chmod", ["+x", script])?
+    std.sys.write_text(status_file, "{\"stacks\": []}\n")?
+    FakeBut {
+        bin_dir: move bin_dir
+        log_file: move log_file
+        status_file: move status_file
     }
 }
 
-/// Runs `wsu` in-process under `workdir` with Blood's `Stdio.Capture` handler, failing the test on `WsuError`.
-priv fn run_wsu_capture(
+/// Paths for a thin `git` wrapper script that logs exact command arguments before delegating to the host `git`.
+priv struct GitSpy {
+    wrapper: str
+    log_file: str
+    real_git: str
+}
+
+/// Installs an executable `git` wrapper script that records arguments and delegates to the real `git` on `PATH`.
+priv fn setup_git_spy(base: str) -> GitSpy needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, wsu.error.WsuError } {
+    let root = std.path.join(base, "_gitspy")
+    std.sys.Fs.make_dir_all(root)?
+    let log_file = std.path.join(root, "git.log")
+    let wrapper = std.path.join(root, "git")
+    let real_git = wsu.process.run(wsu.process.ExecEnv { cwd: "" }, "sh", ["-c", "command -v git"])?.trim()
+    std.sys.write_text(
+        wrapper,
+        r#"#!/usr/bin/env sh
+set -u
+printf '%s\n' "$*" >> "${GIT_SPY_LOG}"
+exec "${GIT_SPY_REAL}" "$@"
+"#,
+    )?
+    let _ = wsu.process.run(wsu.process.ExecEnv { cwd: "" }, "chmod", ["+x", wrapper.clone()])?
+    GitSpy {
+        wrapper: move wrapper
+        log_file: move log_file
+        real_git: move real_git
+    }
+}
+
+priv fn with_git_spy(env: wsu.process.ExecEnv, spy: GitSpy) -> wsu.process.ExecEnv {
+    let out = env.clone()
+    out.bin_overrides.push(wsu.process.EnvVar { key: "git", value: spy.wrapper.clone() })
+    out.extra_env.push(wsu.process.EnvVar { key: "GIT_SPY_LOG", value: spy.log_file.clone() })
+    out.extra_env.push(wsu.process.EnvVar { key: "GIT_SPY_REAL", value: spy.real_git.clone() })
+    out
+}
+
+/// Filters any directory containing a real host `but` binary out of `PATH` so tests never touch host GitButler.
+priv fn path_without_but() -> str needs { std.sys.Env, std.sys.Fs } {
+    let current = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let kept: Vec<str> = []
+    for dir in current.split(":") {
+        if dir.is_empty() {
+            continue
+        }
+        if !wsu.workspace.path_exists(std.path.join(dir, "but")) {
+            kept.push(dir.clone())
+        }
+    }
+    std.text.join(kept, ":")
+}
+
+/// Builds an isolated `ExecEnv` with deterministic Git config, explicit `PATH`, and test-specific env overrides.
+priv fn test_exec_env(
     workdir: str,
+    path_env: str,
+    extra_vars: Vec<wsu.process.EnvVar>,
+) -> wsu.process.ExecEnv {
+    let extra: Vec<wsu.process.EnvVar> = [
+        wsu.process.EnvVar { key: "PATH", value: path_env.clone() }
+        wsu.process.EnvVar { key: "GIT_CONFIG_NOSYSTEM", value: "1" }
+        wsu.process.EnvVar { key: "GIT_CONFIG_GLOBAL", value: "/dev/null" }
+        wsu.process.EnvVar { key: "GIT_AUTHOR_NAME", value: "wsu-test" }
+        wsu.process.EnvVar { key: "GIT_AUTHOR_EMAIL", value: "wsu-test@example.com" }
+        wsu.process.EnvVar { key: "GIT_COMMITTER_NAME", value: "wsu-test" }
+        wsu.process.EnvVar { key: "GIT_COMMITTER_EMAIL", value: "wsu-test@example.com" }
+    ]
+    for item in extra_vars {
+        extra.push(wsu.process.EnvVar { key: item.key.clone(), value: item.value.clone() })
+    }
+    wsu.process.ExecEnv {
+        cwd: workdir.clone()
+        extra_env: move extra
+    }
+}
+
+priv fn test_exec(workdir: str) -> wsu.process.ExecEnv needs { std.sys.Env, std.sys.Fs } {
+    test_exec_env(workdir, path_without_but(), [])
+}
+
+/// Builds an `ExecEnv` with `fake.bin_dir` prepended to a host-`but`-free `PATH` for deterministic GitButler tests.
+priv fn test_exec_but(
+    workdir: str,
+    fake: FakeBut,
+    extra_vars: Vec<wsu.process.EnvVar>,
+) -> wsu.process.ExecEnv needs { std.sys.Env, std.sys.Fs } {
+    let base_path = path_without_but()
+    let path_env = if base_path.is_empty() { fake.bin_dir.clone() } else { "${fake.bin_dir}:$base_path" }
+    let vars: Vec<wsu.process.EnvVar> = [
+        wsu.process.EnvVar { key: "FAKE_BUT_LOG", value: fake.log_file.clone() }
+        wsu.process.EnvVar { key: "FAKE_BUT_STATUS_FILE", value: fake.status_file.clone() }
+    ]
+    for item in extra_vars {
+        vars.push(wsu.process.EnvVar { key: item.key.clone(), value: item.value.clone() })
+    }
+    test_exec_env(workdir, path_env, vars)
+}
+
+/// Runs `wsu` in-process under `env` with Blood's `Stdio.Capture` handler, failing the test on `WsuError`.
+priv fn run_wsu_capture_with_env(
+    env: wsu.process.ExecEnv,
     args: Vec<str>,
 ) -> CapturedOutput needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { cli.Usage, std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         let cmd = wsu.cli.parse_args(args)?
         try {
-            wsu.ops.execute(test_exec(workdir), cmd)?
+            wsu.ops.execute(env, cmd)?
         } catch {
             wsu.error.WsuError { message } => {
                 std.r#test.fail_msg("run_wsu_ok failed: $message")
@@ -40,6 +174,35 @@ priv fn run_wsu_capture(
             stderr: std.sys.Stdio.Capture.stderr_text()?
         }
     }
+}
+
+priv fn run_wsu_with_env(
+    env: wsu.process.ExecEnv,
+    args: Vec<str>,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { cli.Usage, std.Malformed } {
+    run_wsu_capture_with_env(env, args)?.stdout
+}
+
+priv fn run_wsu_err_with_env(
+    env: wsu.process.ExecEnv,
+    args: Vec<str>,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { cli.Usage } {
+    provide { std.sys.Stdio.Capture } {
+        let cmd = wsu.cli.parse_args(args)?
+        try {
+            wsu.ops.execute(env, cmd)?
+            ""
+        } catch {
+            wsu.error.WsuError { message } => message
+        }
+    }
+}
+
+priv fn run_wsu_capture(
+    workdir: str,
+    args: Vec<str>,
+) -> CapturedOutput needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { cli.Usage, std.Malformed } {
+    run_wsu_capture_with_env(test_exec(workdir), args)?
 }
 
 priv fn run_wsu_ok(
@@ -54,21 +217,13 @@ priv fn run_wsu_err(
     workdir: str,
     args: Vec<str>,
 ) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { cli.Usage } {
-    provide { std.sys.Stdio.Capture } {
-        let cmd = wsu.cli.parse_args(args)?
-        try {
-            wsu.ops.execute(test_exec(workdir), cmd)?
-            ""
-        } catch {
-            wsu.error.WsuError { message } => message
-        }
-    }
+    run_wsu_err_with_env(test_exec(workdir), args)?
 }
 
 priv fn run_git(
     workdir: str,
     args: Vec<str>,
-) -> str needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
     wsu.process.run(test_exec(workdir), "git", args)?
 }
 
@@ -583,5 +738,270 @@ test "remove with force discards uncommitted and unpushed work" {
 
         assert !std.sys.Fs.exists(lib)?
         assert !std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?.contains("lib = ")
+    }
+}
+
+test "status uses but status --json to hide gitbutler/workspace and show active virtual branches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-but-status-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_but(base)?
+        let ws = make_workspace_with_lib(base)?
+        let lib = std.path.join(ws, "lib")
+
+        let _ = run_git(lib, ["branch", "gitbutler/target"])?
+        let _ = run_git(lib, ["checkout", "-b", "feat-login"])?
+        let _ = run_git(lib, ["commit", "--allow-empty", "-m", "Login commit"])?
+        let _ = run_git(lib, ["checkout", "-b", "gitbutler/workspace", "main"])?
+        let _ = run_git(lib, ["commit", "--allow-empty", "-m", "GitButler Workspace Commit"])?
+
+        std.sys.write_text(
+            fake.status_file,
+            """
+            {
+              "stacks": [
+                {
+                  "cliId": "s1",
+                  "branches": [
+                    { "name": "feat-login", "branchStatus": "completelyUnpushed" }
+                  ]
+                }
+              ]
+            }
+            """,
+        )?
+
+        let out = run_wsu_with_env(test_exec_but(ws, fake, []), ["status"])?
+        assert !out.contains("gitbutler")
+        assert out.contains("N *feat-login")
+        golden.assert_golden("golden", "status_but.golden", out)
+
+        // Empty stacks falls back to the target branch.
+        std.sys.write_text(fake.status_file, "{\"stacks\": []}\n")?
+        let _ = run_git(lib, ["branch", "-D", "feat-login"])?
+        let fallback_out = run_wsu_with_env(test_exec_but(ws, fake, []), ["status"])?
+        assert !fallback_out.contains("gitbutler")
+        assert fallback_out.contains("*main, S")
+    }
+}
+
+test "status falls back to virtual_branches.toml and targetref" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-but-toml-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_but(base)?
+        let ws = make_workspace_with_lib(base)?
+        let lib = std.path.join(ws, "lib")
+
+        let _ = run_git(lib, ["branch", "gitbutler/target"])?
+        let _ = run_git(lib, ["branch", "feat-toml"])?
+        let _ = run_git(lib, ["checkout", "-b", "gitbutler/workspace"])?
+
+        let gb_dir = std.path.join(lib, ".git/gitbutler")
+        std.sys.Fs.make_dir_all(gb_dir)?
+        let vb_toml = std.path.join(gb_dir, "virtual_branches.toml")
+        std.sys.write_text(
+            vb_toml,
+            """
+            [branches.uuid1]
+            id = "uuid1"
+            in_workspace = true
+
+            [[branches.uuid1.heads]]
+            name = "feat-toml"
+            archived = false
+
+            """,
+        )?
+
+        // Without `but` on PATH, reads .git/gitbutler/virtual_branches.toml.
+        let no_but_out = run_wsu_ok(ws, ["status"])?
+        assert !no_but_out.contains("gitbutler")
+        assert no_but_out.contains("N *feat-toml")
+
+        // When `but status --json` exits non-zero, also falls back to virtual_branches.toml.
+        let fail_env = test_exec_but(
+            ws,
+            fake,
+            [wsu.process.EnvVar { key: "FAKE_BUT_STATUS_FAIL", value: "1" }],
+        )
+        let fail_out = run_wsu_with_env(fail_env, ["status"])?
+        assert !fail_out.contains("gitbutler")
+        assert fail_out.contains("N *feat-toml")
+
+        // Removing virtual_branches.toml resolves gitbutler.project.targetref.
+        std.sys.Fs.remove(vb_toml)?
+        let _ = run_git(lib, ["branch", "-D", "feat-toml"])?
+        let _ = run_git(lib, ["config", "gitbutler.project.targetref", "refs/remotes/origin/trunk"])?
+        let target_out = run_wsu_ok(ws, ["status"])?
+        assert !target_out.contains("gitbutler")
+        assert target_out.contains("*trunk, S")
+    }
+}
+
+test "remove allows clean gitbutler/workspace and refuses unpushed virtual branches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-but-remove-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_but(base)?
+        let ws = make_workspace_with_lib(base)?
+        let lib = std.path.join(ws, "lib")
+
+        let _ = run_git(lib, ["branch", "gitbutler/target"])?
+        let _ = run_git(lib, ["checkout", "-b", "gitbutler/workspace"])?
+        let _ = run_git(lib, ["commit", "--allow-empty", "-m", "GitButler Workspace Commit"])?
+
+        // Clean gitbutler/workspace with no active virtual branches is allowed without --force.
+        let _ = run_wsu_with_env(test_exec_but(ws, fake, []), ["remove", "lib"])?
+        assert !std.sys.Fs.exists(lib)?
+
+        // Re-add lib and test protection for unpushed virtual branches.
+        let remote = std.path.join(base, "_remotes/lib.git")
+        let _ = run_wsu_ok(ws, ["add", remote])?
+        let _ = run_git(lib, ["branch", "gitbutler/target"])?
+        let _ = run_git(lib, ["checkout", "-b", "gitbutler/workspace"])?
+        let _ = run_git(lib, ["commit", "--allow-empty", "-m", "GitButler Workspace Commit"])?
+
+        // Active unpushed virtual branch reported by `but status --json` blocks removal.
+        std.sys.write_text(
+            fake.status_file,
+            """
+            {
+              "stacks": [
+                {
+                  "branches": [
+                    { "name": "feat-login", "branchStatus": "completelyUnpushed" }
+                  ]
+                }
+              ]
+            }
+            """,
+        )?
+        let vbranch_err = run_wsu_err_with_env(test_exec_but(ws, fake, []), ["remove", "lib"])?
+        assert vbranch_err.contains("unpushed virtual branch")
+        assert std.sys.Fs.exists(lib)?
+
+        // Fallback virtual_branches.toml active unpushed branch (when `but` is absent) blocks removal.
+        let gb_dir = std.path.join(lib, ".git/gitbutler")
+        std.sys.Fs.make_dir_all(gb_dir)?
+        let vb_toml = std.path.join(gb_dir, "virtual_branches.toml")
+        std.sys.write_text(
+            vb_toml,
+            """
+            [branches.uuid1]
+            in_workspace = true
+            name = "feat-toml"
+
+            """,
+        )?
+        let toml_err = run_wsu_err(ws, ["remove", "lib"])?
+        assert toml_err.contains("unpushed virtual branch")
+        std.sys.Fs.remove(vb_toml)?
+
+        // Dirty file on otherwise clean gitbutler/workspace blocks removal.
+        std.sys.write_text(std.path.join(lib, "dirty.txt"), "wip\n")?
+        let dirty_err = run_wsu_err_with_env(
+            test_exec_but(
+                ws,
+                fake,
+                [wsu.process.EnvVar { key: "FAKE_BUT_STATUS_FAIL", value: "1" }],
+            ),
+            ["remove", "lib"],
+        )?
+        assert dirty_err.contains("1 uncommitted file")
+
+        // Unpushed commits on a virtual branch ref also block removal.
+        let _ = run_git(lib, ["branch", "feat-login", "main"])?
+        let _ = run_git(lib, ["checkout", "feat-login"])?
+        let _ = run_git(lib, ["commit", "--allow-empty", "-m", "Login commit"])?
+        let _ = run_git(lib, ["checkout", "gitbutler/workspace"])?
+        let commit_err = run_wsu_err_with_env(test_exec_but(ws, fake, []), ["remove", "lib"])?
+        assert commit_err.contains("1 unpushed commit")
+
+        // Force removes even with unpushed virtual branch work.
+        let _ = run_wsu_with_env(test_exec_but(ws, fake, []), ["remove", "--force", "lib"])?
+        assert !std.sys.Fs.exists(lib)?
+    }
+}
+
+priv fn read_log_or_empty(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? {
+        return ""
+    }
+    std.sys.Fs.read_text(path)?
+}
+
+test "init --but writes vcs=but in .wsu.toml clones with files ref format and runs but setup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-but-init-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_but(base)?
+        let git_spy = setup_git_spy(base)?
+        let remote = make_bare_repo(base, "lib", [("BUCK", "")])?
+
+        let _ = run_wsu_with_env(test_exec_but(base, fake, []), ["init", "ws", "--but"])?
+        let ws = std.path.join(base, "ws")
+        assert read_log_or_empty(fake.log_file)?.is_empty()
+        assert std.sys.Fs.read_text(std.path.join(ws, ".wsu.toml"))? == "vcs = \"but\"\n"
+        assert !std.sys.Fs.exists(std.path.join(ws, ".git"))?
+
+        let add_env = with_git_spy(test_exec_but(ws, fake, []), git_spy)
+        let _ = run_wsu_with_env(add_env, ["add", remote.clone()])?
+        let git_log = read_log_or_empty(git_spy.log_file)?
+        assert git_log.contains("-c init.defaultRefFormat=files clone -- $remote lib\n")
+        let but_log = read_log_or_empty(fake.log_file)?
+        assert but_log.contains("/ws/lib|setup\n")
+        assert !but_log.contains("/ws|setup\n")
+    }
+}
+
+test "plain init without --but clones without files ref override and does not invoke but" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-plain-init-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_but(base)?
+        let git_spy = setup_git_spy(base)?
+        let remote = make_bare_repo(base, "lib", [("BUCK", "")])?
+
+        let _ = run_wsu_with_env(test_exec_but(base, fake, []), ["init", "ws"])?
+        let ws = std.path.join(base, "ws")
+        assert std.sys.Fs.read_text(std.path.join(ws, ".wsu.toml"))? == "vcs = \"git\"\n"
+
+        let add_env = with_git_spy(test_exec_but(ws, fake, []), git_spy)
+        let _ = run_wsu_with_env(add_env, ["add", remote.clone()])?
+        let git_log = read_log_or_empty(git_spy.log_file)?
+        assert git_log.contains("clone -- $remote lib\n")
+        assert !git_log.contains("init.defaultRefFormat=files")
+        assert read_log_or_empty(fake.log_file)?.is_empty()
+    }
+}
+
+test "add in --but workspace surfaces clear error when but is missing or fails" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-but-err-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let fake = setup_fake_but(base)?
+        let remote = make_bare_repo(base, "lib", [("BUCK", "")])?
+
+        let _ = run_wsu_ok(base, ["init", "ws-missing", "--but"])?
+        let missing_err = run_wsu_err(std.path.join(base, "ws-missing"), ["add", remote.clone()])?
+        assert missing_err.contains("GitButler")
+        assert missing_err.contains("PATH")
+
+        let _ = run_wsu_ok(base, ["init", "ws-fail", "--but"])?
+        let fail_env = test_exec_but(
+            std.path.join(base, "ws-fail"),
+            fake,
+            [wsu.process.EnvVar { key: "FAKE_BUT_SETUP_FAIL", value: "1" }],
+        )
+        let fail_err = run_wsu_err_with_env(fail_env, ["add", remote])?
+        assert fail_err.contains("GitButler")
+        assert fail_err.contains("but setup failed")
     }
 }

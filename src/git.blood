@@ -44,8 +44,27 @@ pub fn unsaved_work(
         push_count(mut work, wsu.process.run(repo, "git", args)?.lines().len(), "uncommitted file", "uncommitted files")
     }
     push_count(mut work, wsu.process.run(repo, "git", ["stash", "list"])?.lines().len(), "stash", "stashes")
-    let unpushed = wsu.process.run(repo, "git", ["rev-list", "--branches", "HEAD", "--not", "--remotes"])?
+    let head = (wsu.process.try_run(repo, "git", ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? "").trim()
+    let is_gb = wsu.gitbutler.is_workspace_branch(head)
+    // Exclude GitButler's synthetic integration refs so its auto-generated workspace commit does not trigger false positives.
+    let rev_args: Vec<str> = [
+        "rev-list",
+        "--exclude=gitbutler/workspace",
+        "--exclude=gitbutler/target",
+        "--branches",
+    ]
+    if !is_gb {
+        rev_args.push("HEAD")
+    }
+    rev_args.push("--not")
+    rev_args.push("--remotes")
+    let unpushed = wsu.process.run(repo, "git", rev_args)?
     push_count(mut work, unpushed.lines().len(), "unpushed commit", "unpushed commits")
+    if is_gb {
+        // Also guard virtual branches tracked only by GitButler (without unpushed `refs/heads/*` commits).
+        let extra = wsu.gitbutler.unpushed_virtual_branch_count(repo)
+        push_count(mut work, extra, "unpushed virtual branch", "unpushed virtual branches")
+    }
     work
 }
 
@@ -151,17 +170,26 @@ priv fn repo_status(
 priv fn list_branches(
     repo: wsu.process.ExecEnv,
     remote: str,
-) -> Vec<Branch> needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+) -> Vec<Branch> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
     let head = (wsu.process.try_run(repo, "git", ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? "").trim()
+    let is_gb = wsu.gitbutler.is_workspace_branch(head)
+    let gb = if is_gb { wsu.gitbutler.workspace_branches(repo) } else { wsu.gitbutler.WorkspaceBranches.None }
+    let active_names = active_branch_names(head, gb)
     let branches: Vec<Branch> = []
     for name in wsu.process.run(repo, "git", ["for-each-ref", "--format=%(refname:short)", "refs/heads"])?.lines() {
+        // Hide internal `gitbutler/workspace` and `gitbutler/target` branches; active virtual branches are merged below.
+        if wsu.gitbutler.is_internal_branch(name) {
+            continue
+        }
         branches.push(Branch {
             name: name.clone()
             state: push_state(repo, name, remote)
-            active: name == head
+            active: active_names.contains(name)
         })
     }
-    if head.is_empty() {
+    if is_gb {
+        append_gitbutler_branches(mut branches, repo, gb)
+    } else if head.is_empty() {
         let commit = wsu.process.run(repo, "git", ["rev-parse", "--short=7", "HEAD"])?.trim()
         branches.push(Branch { name: "HEAD($commit)", state: .UpToDate, active: true })
     } else if !branches.any({ branch => branch.active }) {
@@ -171,12 +199,69 @@ priv fn list_branches(
     branches
 }
 
+/// Resolves the branch names that should be marked active (`*`) for either a GitButler workspace or standard Git HEAD.
+priv fn active_branch_names(head: str, gb: wsu.gitbutler.WorkspaceBranches) -> Vec<str> {
+    match gb {
+        .Virtual { branches } => {
+            let names: Vec<str> = []
+            for vb in branches {
+                names.push(vb.name.clone())
+            }
+            names
+        }
+        .Target { name } => [name.clone()]
+        .None => {
+            if head.is_empty() || wsu.gitbutler.is_internal_branch(head) {
+                []
+            } else {
+                [head.clone()]
+            }
+        }
+    }
+}
+
+/// Appends active GitButler virtual branches (or the resolved target branch) that are not already in `refs/heads`.
+priv fn append_gitbutler_branches(
+    mut branches: Vec<Branch>,
+    repo: wsu.process.ExecEnv,
+    gb: wsu.gitbutler.WorkspaceBranches,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match gb {
+        .Virtual { branches: vbranches } => {
+            for vb in vbranches {
+                if branches.any({ b => b.name == vb.name }) {
+                    continue
+                }
+                let state = match vb.hint {
+                    .Pushed => PushState.UpToDate
+                    .Ahead => PushState.Ahead
+                    .NoRemote => PushState.NoRemote
+                    .Unknown => {
+                        if wsu.gitbutler.has_remote_branch(repo, vb.name) {
+                            PushState.UpToDate
+                        } else {
+                            PushState.NoRemote
+                        }
+                    }
+                }
+                branches.push(Branch { name: vb.name.clone(), state, active: true })
+            }
+        }
+        .Target { name } => {
+            if !branches.any({ b => b.name == name }) {
+                branches.push(Branch { name: name.clone(), state: .UpToDate, active: true })
+            }
+        }
+        .None => ()
+    }
+}
+
 /// Compares local `branch` against `<remote>/<branch>` via `git rev-list --left-right --count`.
 priv fn push_state(
     repo: wsu.process.ExecEnv,
     branch: str,
     remote: str,
-) -> PushState needs { std.sys.Env, std.sys.Process } {
+) -> PushState needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let range = "refs/heads/$branch...refs/remotes/$remote/$branch"
     let .Some(counts) = wsu.process.try_run(repo, "git", ["rev-list", "--left-right", "--count", move range]) else {
         return .NoRemote

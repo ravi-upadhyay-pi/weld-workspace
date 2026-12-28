@@ -9,7 +9,7 @@ pub fn execute(
         .Add { repo_name, url } => add(exec, repo_name, url)?
         .Remove { repo_name, force } => remove(exec, repo_name, force)?
         .Status { remote } => write_stdout(wsu.git.status_text(workspace_of(exec)?, remote)?)?
-        .Init { name } => init(exec, name)?
+        .Init { name, but } => init(exec, name, but)?
     }
 }
 
@@ -18,6 +18,7 @@ pub fn execute(
 priv fn init(
     exec: wsu.process.ExecEnv,
     name: str,
+    but: bool,
 ) needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
     if wsu.workspace.find_workspace_root(exec.cwd) is .Some(_) {
         fail wsu.error.msg("This command must be run outside of an existing workspace.")
@@ -26,7 +27,8 @@ priv fn init(
     info_line("Initializing workspace '$name'...")?
     let workspace = exec.with_cwd(exec.path(name))
     wsu.workspace.create_dir(workspace.cwd)?
-    wsu.workspace.write_config(workspace.cwd, wsu.workspace.WorkspaceConfig { vcs: "git" })?
+    let vcs = if but { "but" } else { "git" }
+    wsu.workspace.write_config(workspace.cwd, wsu.workspace.WorkspaceConfig { vcs })?
     wsu.workspace.write_text(workspace.path("README.md"), "# $name\n")?
     wsu.workspace.write_text(workspace.path(".buckroot"), "")?
     wsu.workspace.write_text(workspace.path(".buckconfig"), wsu.buck2.starter_buckconfig())?
@@ -36,6 +38,7 @@ priv fn init(
 }
 
 /// Clones `url` into `<workspace>/<repo_name>` and wires it into `.buckconfig` if it is a Buck2 repo.
+/// In `vcs = "but"` workspaces, forces file-backed Git refs during clone and initializes GitButler.
 priv fn add(
     exec: wsu.process.ExecEnv,
     repo_name: str,
@@ -43,9 +46,19 @@ priv fn add(
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
     let workspace = workspace_of(exec)?
     require_absent(workspace, repo_name)?
+    let use_but = wsu.gitbutler.is_workspace_enabled(workspace.cwd)
     info_line("Cloning '$repo_name' from '$url'...")?
-    git(workspace, ["clone", "--", url.clone(), repo_name.clone()])?
+    if use_but {
+        // GitButler requires file-backed Git refs even on machines where Git defaults to reftable.
+        git(workspace, ["-c", "init.defaultRefFormat=files", "clone", "--", url.clone(), repo_name.clone()])?
+    } else {
+        git(workspace, ["clone", "--", url.clone(), repo_name.clone()])?
+    }
     wire(workspace.cwd, repo_name)?
+    if use_but {
+        info_line("Setting up GitButler in '$repo_name'...")?
+        wsu.gitbutler.setup_repo(workspace.with_cwd(workspace.path(repo_name)), repo_name)?
+    }
     info_line("Success.")?
 }
 
@@ -138,7 +151,7 @@ priv fn unwire(root: str, repo_name: str) -> bool needs { std.sys.Fs, std.sys.St
 priv fn git(
     exec: wsu.process.ExecEnv,
     args: Vec<str>,
-) needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
     let _ = wsu.process.run(exec, "git", args)?
 }
 

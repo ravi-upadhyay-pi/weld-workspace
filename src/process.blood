@@ -31,7 +31,7 @@ pub fn run(
     exec: ExecEnv,
     program: str,
     args: Vec<str>,
-) -> str needs { std.sys.Env, std.sys.Process } fails { wsu.error.WsuError } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
     let command = std.sys.Command {
         program: resolve_program(exec, program)
         args: args.clone()
@@ -60,15 +60,33 @@ pub fn try_run(
     exec: ExecEnv,
     program: str,
     args: Vec<str>,
-) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     (try run(exec, program, args)).ok()
 }
 
-/// Returns a test-supplied binary override for `program`, or `program` unchanged for `PATH` lookup.
-priv fn resolve_program(exec: ExecEnv, program: str) -> str {
+/// Resolves `program` via test `bin_overrides`, an overridden `PATH` in `exec.extra_env`, or standard `PATH` lookup.
+/// Checking `exec.extra_env`'s `PATH` explicitly ensures tests can hide or stub host binaries like `but`.
+priv fn resolve_program(exec: ExecEnv, program: str) -> str needs { std.sys.Fs } {
     for entry in exec.bin_overrides {
         if entry.key == program {
             return entry.value.clone()
+        }
+    }
+    if !program.contains("/") {
+        for entry in exec.extra_env {
+            if entry.key == "PATH" {
+                for dir in entry.value.split(":") {
+                    if dir.is_empty() {
+                        continue
+                    }
+                    let candidate = std.path.join(dir, program)
+                    if std.sys.Fs.exists(candidate) catch { std.sys.IoError { .. } => false } {
+                        return candidate
+                    }
+                }
+                // Force a lookup miss rather than falling back to the host process's `PATH` when `PATH` was explicitly overridden.
+                return "/nonexistent/$program"
+            }
         }
     }
     program.clone()

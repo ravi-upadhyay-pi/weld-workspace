@@ -42,6 +42,8 @@ pub enum Cli {
         /// Workspace directory name
         @cli.Command(positional: true, value_name: "NAME")
         name: str
+        /// Enable GitButler in repositories added to this workspace
+        but: bool
     }
     /// Print this message or the help of the given subcommand(s)
     Help {
@@ -57,7 +59,7 @@ pub enum Command {
     Add { repo_name: str, url: str }
     Remove { repo_name: str, force: bool }
     Status { remote: str }
-    Init { name: str }
+    Init { name: str, but: bool }
 }
 
 /// Returns the `cli.Spec` for `wsu`, allowing `wsu` with no subcommand to default to `status`.
@@ -83,12 +85,12 @@ pub fn parse_args(args: Vec<str>) -> Command fails { cli.Usage } {
             .Remove { repo_name: move cleaned, force }
         }
         .Status { remote } => .Status { remote }
-        .Init { name } => {
+        .Init { name, but } => {
             let cleaned = strip_trailing_slashes(name)
             if cleaned.is_empty() {
                 fail usage_error("missing required argument <NAME> for 'init'")
             }
-            .Init { name: move cleaned }
+            .Init { name: move cleaned, but }
         }
         .Help { command } => fail help_usage(command)
     }
