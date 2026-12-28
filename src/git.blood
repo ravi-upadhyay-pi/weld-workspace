@@ -33,9 +33,26 @@ priv struct Override {
     managed: bool
 }
 
-/// Describes unsaved work in the repository at `repo.cwd`, such as "2 unpushed commits".
+/// Describes unsaved work in a primary repository checkout at `repo.cwd`, such as "2 unpushed commits".
 pub fn unsaved_work(
     repo: wsu.process.ExecEnv,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    collect_unsaved_work(repo, true)?
+}
+
+/// Describes unsaved work in a linked Git worktree at `repo.cwd`.
+/// Scopes unpushed commit checks to the worktree's own `HEAD` (unless checked out on `gitbutler/workspace`)
+/// so unrelated WIP branches in the primary workspace do not falsely block removing a clean worktree.
+pub fn worktree_unsaved_work(
+    repo: wsu.process.ExecEnv,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    collect_unsaved_work(repo, false)?
+}
+
+/// Shared unsaved-work inspector used by both `wsu remove` (all branches) and `wsu worktree remove` (worktree-scoped).
+priv fn collect_unsaved_work(
+    repo: wsu.process.ExecEnv,
+    all_branches: bool,
 ) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
     let work: Vec<str> = []
     if wsu.workspace.path_exists(repo.path(".git")) {
@@ -46,18 +63,27 @@ pub fn unsaved_work(
     push_count(mut work, wsu.process.run(repo, "git", ["stash", "list"])?.lines().len(), "stash", "stashes")
     let head = (wsu.process.try_run(repo, "git", ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? "").trim()
     let is_gb = wsu.gitbutler.is_workspace_branch(head)
-    // Exclude GitButler's synthetic integration refs so its auto-generated workspace commit does not trigger false positives.
-    let rev_args: Vec<str> = [
-        "rev-list",
-        "--exclude=gitbutler/workspace",
-        "--exclude=gitbutler/target",
-        "--branches",
-    ]
-    if !is_gb {
-        rev_args.push("HEAD")
+    let rev_args: Vec<str> = if all_branches || is_gb {
+        // Exclude GitButler's synthetic integration refs so its auto-generated workspace commit does not trigger false positives.
+        let args: Vec<str> = [
+            "rev-list",
+            "--exclude=gitbutler/workspace",
+            "--exclude=gitbutler/target",
+            "--branches",
+        ]
+        if !is_gb {
+            args.push("HEAD")
+        }
+        args.push("--not")
+        args.push("--remotes")
+        args
+    } else if head.is_empty() {
+        // For a detached linked worktree, only commits unreachable from any remote or local branch would be orphaned.
+        ["rev-list", "HEAD", "--not", "--remotes", "--branches"]
+    } else {
+        // For a linked worktree on a branch (including `but commit -b <branch>`), guard unpushed commits on that branch.
+        ["rev-list", "HEAD", "--not", "--remotes"]
     }
-    rev_args.push("--not")
-    rev_args.push("--remotes")
     let unpushed = wsu.process.run(repo, "git", rev_args)?
     push_count(mut work, unpushed.lines().len(), "unpushed commit", "unpushed commits")
     if is_gb {
@@ -66,6 +92,70 @@ pub fn unsaved_work(
         push_count(mut work, extra, "unpushed virtual branch", "unpushed virtual branches")
     }
     work
+}
+
+/// Resolves the base ref to detach a new linked worktree at for the primary repository at `repo.cwd`.
+/// Prefers `origin/HEAD` (or `origin/main` / `origin/master`), falling back to `HEAD` for offline/local-only repos.
+pub fn resolve_worktree_base_ref(
+    repo: wsu.process.ExecEnv,
+    repo_name: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    if wsu.process.try_run(repo, "git", ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]) is .Some(sym) {
+        let trimmed = sym.trim()
+        if (try std.text.strip_prefix(trimmed, "refs/remotes/")) is .Ok(short_ref) {
+            if !short_ref.is_empty() && ref_resolves_to_commit(repo, trimmed) {
+                return short_ref
+            }
+        }
+    }
+    if ref_resolves_to_commit(repo, "refs/remotes/origin/main") {
+        return "origin/main"
+    }
+    if ref_resolves_to_commit(repo, "refs/remotes/origin/master") {
+        return "origin/master"
+    }
+    if ref_resolves_to_commit(repo, "HEAD") {
+        return "HEAD"
+    }
+    fail wsu.error.msg("cannot create worktree for '$repo_name': repository has no commits yet.")
+}
+
+priv fn ref_resolves_to_commit(
+    repo: wsu.process.ExecEnv,
+    ref_name: str,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    wsu.process.try_run(repo, "git", ["rev-parse", "--verify", "--quiet", "$ref_name^{commit}"]) is .Some(_)
+}
+
+/// Returns a short display label for the checked-out branch or detached commit of `repo.cwd`.
+/// When `HEAD` is on `gitbutler/workspace`, resolves active virtual branches or target branch instead.
+pub fn head_summary(
+    repo: wsu.process.ExecEnv,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let head = (wsu.process.try_run(repo, "git", ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? "").trim()
+    if wsu.gitbutler.is_workspace_branch(head) {
+        return match wsu.gitbutler.workspace_branches(repo) {
+            .Virtual { branches } => {
+                let names: Vec<str> = []
+                for vb in branches {
+                    names.push(vb.name.clone())
+                }
+                if names.is_empty() { "gitbutler" } else { std.text.join(names, "+") }
+            }
+            .Target { name } => name
+            .None => "gitbutler"
+        }
+    }
+    if !head.is_empty() {
+        return head
+    }
+    match wsu.process.try_run(repo, "git", ["rev-parse", "--short=7", "HEAD"]) {
+        .Some(commit) => {
+            let short = commit.trim()
+            if short.is_empty() { "detached" } else { "HEAD($short)" }
+        }
+        .None => "detached"
+    }
 }
 
 priv fn push_count(mut out: Vec<str>, count: u64, singular: str, plural: str) {

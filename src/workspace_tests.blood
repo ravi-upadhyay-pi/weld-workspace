@@ -9,6 +9,57 @@ test "format_config and parse_config round-trip vcs modes and ignore comments" {
     assert wsu.workspace.parse_config("") == wsu.workspace.WorkspaceConfig { vcs: "git" }
 }
 
+test "format_config and parse_config round-trip linked worktree metadata and registry" {
+    let wt_cfg = wsu.workspace.WorkspaceConfig {
+        vcs: "but"
+        parent: .Some("/tmp/primary ws/root")
+        worktree: .Some("feat-auth")
+    }
+    assert wsu.workspace.is_worktree(wt_cfg)
+    let wt_text = wsu.workspace.format_config(wt_cfg)
+    assert wt_text == "vcs = \"but\"\nparent = \"/tmp/primary ws/root\"\nworktree = \"feat-auth\"\n"
+    assert wsu.workspace.parse_config(wt_text) == wt_cfg
+
+    let primary_cfg = wsu.workspace.WorkspaceConfig {
+        vcs: "git"
+        worktrees: [
+            wsu.workspace.WorktreeEntry { name: "zeta", path: "/tmp/wt/zeta" }
+            wsu.workspace.WorktreeEntry { name: "alpha.1", path: "/tmp/wt/a \"quoted\"\\dir" }
+        ]
+    }
+    assert !wsu.workspace.is_worktree(primary_cfg)
+    let primary_text = wsu.workspace.format_config(primary_cfg)
+    assert primary_text.contains("[worktrees]\n")
+    assert primary_text.contains("\"alpha.1\" = \"/tmp/wt/a \\\"quoted\\\"\\\\dir\"\n")
+    assert primary_text.contains("zeta = \"/tmp/wt/zeta\"\n")
+
+    let parsed = wsu.workspace.parse_config(primary_text)
+    assert parsed == wsu.workspace.WorkspaceConfig {
+        vcs: "git"
+        worktrees: [
+            wsu.workspace.WorktreeEntry { name: "alpha.1", path: "/tmp/wt/a \"quoted\"\\dir" }
+            wsu.workspace.WorktreeEntry { name: "zeta", path: "/tmp/wt/zeta" }
+        ]
+    }
+
+    // Unknown sections must not override top-level fields or pollute [worktrees].
+    let noisy = """
+    vcs = "but"
+
+    [other]
+    vcs = "git"
+    ghost = "/tmp/ghost"
+
+    [worktrees]
+    feat = "/tmp/feat-old" # overwritten below
+    feat = '/tmp/feat-new'
+    """
+    assert wsu.workspace.parse_config(noisy) == wsu.workspace.WorkspaceConfig {
+        vcs: "but"
+        worktrees: [wsu.workspace.WorktreeEntry { name: "feat", path: "/tmp/feat-new" }]
+    }
+}
+
 test "find_workspace_root walks upward to nearest .wsu.toml" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("wsu-find-root-")?

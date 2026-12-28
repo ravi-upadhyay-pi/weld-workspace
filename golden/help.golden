@@ -3,11 +3,12 @@ Workspace utilities for managing Git repositories in Buck2 workspaces
 Usage: wsu [COMMAND]
 
 Commands:
-  add     Clone an existing repository and update workspace
-  remove  Remove a repository from workspace
-  status  Show status of all git repos in workspace
-  init    Initialize a new local workspace
-  help    Print this message or the help of the given subcommand(s)
+  add       Clone an existing repository and update workspace
+  remove    Remove a repository from workspace
+  status    Show status of all git repos in workspace
+  init      Initialize a new local workspace
+  worktree  Manage multi-repo workspace worktrees
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help

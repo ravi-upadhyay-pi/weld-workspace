@@ -1,0 +1,12 @@
+Manage multi-repo workspace worktrees
+
+Usage: wsu worktree <COMMAND>
+
+Commands:
+  new     Set up a linked multi-repo workspace worktree
+  add     Attach another repository from the primary workspace into this worktree
+  list    List registered workspace worktrees
+  remove  Remove a registered workspace worktree
+
+Options:
+  -h, --help  Print help

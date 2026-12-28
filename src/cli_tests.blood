@@ -38,10 +38,39 @@ test "parses all subcommands and flag styles" {
     assert wsu.cli.parse_args(["remove", "pkg", "--force"])? == wsu.cli.Command.Remove { repo_name: "pkg", force: true }
     assert wsu.cli.parse_args(["remove", "-f", "pkg"])? == wsu.cli.Command.Remove { repo_name: "pkg", force: true }
 
+    assert wsu.cli.parse_args(["worktree", "new", "feat"])?
+        == wsu.cli.Command.Worktree {
+            command: wsu.cli.WorktreeCommand.New { name: "feat", path: .None, repos: .None }
+        }
+    assert wsu.cli.parse_args(["worktree", "new", "feat", "--path", "/tmp/custom-wt/"])?
+        == wsu.cli.Command.Worktree {
+            command: wsu.cli.WorktreeCommand.New { name: "feat", path: .Some("/tmp/custom-wt"), repos: .None }
+        }
+    assert wsu.cli.parse_args(["worktree", "new", "feat", "--repos", "r1, r2/, r1"])?
+        == wsu.cli.Command.Worktree {
+            command: wsu.cli.WorktreeCommand.New { name: "feat", path: .None, repos: .Some(["r1", "r2"]) }
+        }
+    assert wsu.cli.parse_args(["worktree", "new", "feat", "--repos", "r1", "--repos", "r2,r3"])?
+        == wsu.cli.Command.Worktree {
+            command: wsu.cli.WorktreeCommand.New { name: "feat", path: .None, repos: .Some(["r1", "r2", "r3"]) }
+        }
+    assert wsu.cli.parse_args(["worktree", "add", "my-lib/"])?
+        == wsu.cli.Command.Worktree { command: wsu.cli.WorktreeCommand.Add { repo: "my-lib" } }
+    assert wsu.cli.parse_args(["worktree", "list"])?
+        == wsu.cli.Command.Worktree { command: wsu.cli.WorktreeCommand.List }
+    assert wsu.cli.parse_args(["worktree", "remove", "feat"])?
+        == wsu.cli.Command.Worktree { command: wsu.cli.WorktreeCommand.Remove { name: "feat", force: false } }
+    assert wsu.cli.parse_args(["worktree", "remove", "feat", "-f"])?
+        == wsu.cli.Command.Worktree { command: wsu.cli.WorktreeCommand.Remove { name: "feat", force: true } }
+    assert wsu.cli.parse_args(["worktree", "remove", "--force", "feat"])?
+        == wsu.cli.Command.Worktree { command: wsu.cli.WorktreeCommand.Remove { name: "feat", force: true } }
+
     // Derived cli.Command also parses directly via cli.parse.
     assert cli.parse<wsu.cli.Cli>(["status", "-r", "upstream"])? == wsu.cli.Cli.Status { remote: "upstream" }
     assert cli.parse<wsu.cli.Cli>(["init", "ws"])? == wsu.cli.Cli.Init { name: "ws", but: false }
     assert cli.parse<wsu.cli.Cli>(["init", "ws", "--but"])? == wsu.cli.Cli.Init { name: "ws", but: true }
+    assert cli.parse<wsu.cli.Cli>(["worktree", "list"])?
+        == wsu.cli.Cli.Worktree(wsu.cli.WorktreeCli.List)
 }
 
 test "help and version flags work globally and per subcommand" {
@@ -79,6 +108,21 @@ test "help and version flags work globally and per subcommand" {
     let remove_help = expect_usage(["remove", "--help"])
     assert remove_help.code == 0
     assert cli.show(move remove_help).contains("Remove a repository from workspace\n")
+
+    let wt_help = expect_usage(["worktree", "--help"])
+    assert wt_help.code == 0
+    let wt_help_text = cli.show(move wt_help)
+    assert wt_help_text.contains("Usage: wsu worktree <COMMAND>")
+    assert wt_help_text.contains("new")
+    assert wt_help_text.contains("add")
+    assert wt_help_text.contains("list")
+    assert wt_help_text.contains("remove")
+
+    let wt_new_help = expect_usage(["help", "worktree", "new"])
+    assert wt_new_help.code == 0
+    let wt_new_text = cli.show(move wt_new_help)
+    assert wt_new_text.contains("--path <DIR>")
+    assert wt_new_text.contains("--repos <REPOS>")
 
     let v_short = expect_usage(["-V"])
     assert v_short.code == 0
@@ -129,5 +173,32 @@ test "rendered CLI help output matches goldens" {
         golden.assert_golden("golden", "remove_help.golden", cli.show(expect_usage(["remove", "--help"])))
         golden.assert_golden("golden", "status_help.golden", cli.show(expect_usage(["status", "--help"])))
         golden.assert_golden("golden", "init_help.golden", cli.show(expect_usage(["init", "--help"])))
+        golden.assert_golden("golden", "worktree_help.golden", cli.show(expect_usage(["worktree", "--help"])))
+    }
+}
+
+test "invalid worktree arguments produce Usage error" {
+    let cases: Vec<Vec<str>> = [
+        ["worktree"]
+        ["worktree", "unknown"]
+        ["worktree", "new"]
+        ["worktree", "new", "a/b"]
+        ["worktree", "new", ".."]
+        ["worktree", "new", "feat", "--path", ""]
+        ["worktree", "new", "feat", "--repos", ""]
+        ["worktree", "new", "feat", "--repos", "r1,"]
+        ["worktree", "new", "feat", "--repos", "r1,a/b"]
+        ["worktree", "add"]
+        ["worktree", "add", "a/b"]
+        ["worktree", "add", ""]
+        ["worktree", "remove"]
+        ["worktree", "remove", ""]
+        ["worktree", "list", "extra"]
+        ["help", "worktree", "nonexistent"]
+    ]
+    for args in cases {
+        let u = expect_usage(args)
+        assert u.code == 2
+        assert u.kind is .Error { .. }
     }
 }

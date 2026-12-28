@@ -3,6 +3,40 @@ namespace wsu.cli
 // Raw CLI schema derived by Blood's `@derive(cli.Command)`. Doc comments (`///`) on this
 // enum and its variants/fields become the rendered `--help` text; `parse_args` validates
 // and normalizes `Cli` into `Command`.
+/// Subcommands under `wsu worktree` for managing linked multi-repo workspace worktrees.
+@derive(Eq, Show, cli.Command)
+pub enum WorktreeCli {
+    /// Set up a linked multi-repo workspace worktree
+    New {
+        /// Worktree name (defaults target directory to ../<NAME>)
+        @cli.Command(positional: true, value_name: "NAME")
+        name: str
+        /// Target directory path (defaults to ../<NAME>)
+        @cli.Command(value_name: "DIR")
+        path: Option<str>
+        /// Comma-separated subset of workspace repos to include (default: all)
+        @cli.Command(value_name: "REPOS")
+        repos: Vec<str>
+    }
+    /// Attach another repository from the primary workspace into this worktree
+    Add {
+        /// Repository name in the primary workspace to attach
+        @cli.Command(positional: true, value_name: "REPO")
+        repo: str
+    }
+    /// List registered workspace worktrees
+    List
+    /// Remove a registered workspace worktree
+    Remove {
+        /// Registered worktree name to remove
+        @cli.Command(positional: true, value_name: "NAME")
+        name: str
+        /// Remove even if attached repositories have unsaved work
+        @cli.Command(short: "f")
+        force: bool
+    }
+}
+
 /// Workspace utilities for managing Git repositories in Buck2 workspaces
 @derive(Eq, Show, cli.Command)
 @cli.Command(
@@ -45,12 +79,23 @@ pub enum Cli {
         /// Enable GitButler in repositories added to this workspace
         but: bool
     }
+    /// Manage multi-repo workspace worktrees
+    Worktree(WorktreeCli)
     /// Print this message or the help of the given subcommand(s)
     Help {
         /// Subcommand path to print help for
         @cli.Command(positional: true, value_name: "COMMAND")
         command: Vec<str>
     }
+}
+
+/// Resolved `wsu worktree` subcommand.
+@derive(Eq, Show)
+pub enum WorktreeCommand {
+    New { name: str, path: Option<str>, repos: Option<Vec<str>> }
+    Add { repo: str }
+    List
+    Remove { name: str, force: bool }
 }
 
 /// Resolved CLI command for `wsu`.
@@ -60,6 +105,7 @@ pub enum Command {
     Remove { repo_name: str, force: bool }
     Status { remote: str }
     Init { name: str, but: bool }
+    Worktree { command: WorktreeCommand }
 }
 
 /// Returns the `cli.Spec` for `wsu`, allowing `wsu` with no subcommand to default to `status`.
@@ -92,8 +138,86 @@ pub fn parse_args(args: Vec<str>) -> Command fails { cli.Usage } {
             }
             .Init { name: move cleaned, but }
         }
+        .Worktree(wt) => .Worktree { command: resolve_worktree(wt)? }
         .Help { command } => fail help_usage(command)
     }
+}
+
+/// Validates and normalizes `wsu worktree` subcommand arguments.
+priv fn resolve_worktree(wt: WorktreeCli) -> WorktreeCommand fails { cli.Usage } {
+    match wt {
+        .New { name, path, repos } => {
+            let cleaned_name = validate_single_name(name, "worktree name", "worktree new")?
+            let cleaned_path: Option<str> = match path {
+                .Some(raw) => {
+                    let trimmed = raw.trim()
+                    if trimmed.is_empty() {
+                        fail usage_error("invalid empty --path for 'worktree new'")
+                    }
+                    let stripped = if trimmed == "/" { trimmed.clone() } else { strip_trailing_slashes(trimmed) }
+                    if stripped.is_empty() {
+                        fail usage_error("invalid empty --path for 'worktree new'")
+                    }
+                    .Some(move stripped)
+                }
+                .None => .None
+            }
+            let parsed_repos = parse_repo_list(repos)?
+            .New { name: move cleaned_name, path: move cleaned_path, repos: move parsed_repos }
+        }
+        .Add { repo } => {
+            let cleaned = validate_single_name(repo, "repository name", "worktree add")?
+            .Add { repo: move cleaned }
+        }
+        .List => .List
+        .Remove { name, force } => {
+            let cleaned = validate_single_name(name, "worktree name", "worktree remove")?
+            .Remove { name: move cleaned, force }
+        }
+    }
+}
+
+/// Splits comma-separated `--repos` arguments, trims whitespace and trailing slashes, and deduplicates while preserving order.
+priv fn parse_repo_list(raw_groups: Vec<str>) -> Option<Vec<str>> fails { cli.Usage } {
+    if raw_groups.is_empty() {
+        return .None
+    }
+    let unique: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for group in raw_groups {
+        for part in group.split(",") {
+            let cleaned = validate_single_name(part, "repository name in --repos", "worktree new")?
+            if seen.insert(cleaned.clone()) {
+                unique.push(move cleaned)
+            }
+        }
+    }
+    .Some(move unique)
+}
+
+/// Ensures `raw` is a single path segment (non-empty, not `.` or `..`, and free of slashes or whitespace).
+priv fn validate_single_name(raw: str, label: str, context: str) -> str fails { cli.Usage } {
+    let cleaned = strip_trailing_slashes(raw.trim())
+    if cleaned.is_empty()
+        || cleaned == "."
+        || cleaned == ".."
+        || cleaned.contains("/")
+        || cleaned.contains("\\")
+        || has_ascii_whitespace(cleaned)
+    {
+        fail usage_error("invalid $label '$raw' for '$context'")
+    }
+    cleaned
+}
+
+priv fn has_ascii_whitespace(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            return true
+        }
+    }
+    false
 }
 
 /// Normalizes `wsu add` into a `(repo_name, url)` pair from either a full Git URL or a GitHub owner/repo shorthand.

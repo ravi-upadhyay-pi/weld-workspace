@@ -3,38 +3,120 @@ namespace wsu.workspace
 /// Filename marking the root of a `wsu` workspace directory.
 pub const MARKER_FILE: str = ".wsu.toml"
 
+/// A linked workspace worktree recorded under `[worktrees]` in a primary workspace's `.wsu.toml`.
+@derive(Eq, Show)
+pub struct WorktreeEntry {
+    pub name: str
+    pub path: str
+}
+
 /// Workspace metadata stored in `.wsu.toml` at the workspace root.
+/// Primary workspaces record linked worktrees in `worktrees`; linked worktrees record `parent` and `worktree`.
 @derive(Eq, Show)
 pub struct WorkspaceConfig {
     pub vcs: str = "git"
+    pub parent: Option<str> = .None
+    pub worktree: Option<str> = .None
+    pub worktrees: Vec<WorktreeEntry> = []
+}
+
+/// Returns true when `config` belongs to a linked workspace worktree rather than a primary workspace.
+pub fn is_worktree(config: WorkspaceConfig) -> bool {
+    config.parent is .Some(_)
 }
 
 /// Formats `config` as a minimal human-readable `.wsu.toml` file.
+/// Produces exact `"vcs = \"...\"\n"` output when optional worktree fields and registry entries are empty.
 pub fn format_config(config: WorkspaceConfig) -> str {
-    "vcs = \"${config.vcs}\"\n"
+    let out = std.text.Builder.new()
+    out.push_line("vcs = ${format_toml_str(config.vcs)}")
+    if config.parent is .Some(parent) && !parent.is_empty() {
+        out.push_line("parent = ${format_toml_str(parent)}")
+    }
+    if config.worktree is .Some(name) && !name.is_empty() {
+        out.push_line("worktree = ${format_toml_str(name)}")
+    }
+    if !config.worktrees.is_empty() {
+        let sorted: Vec<WorktreeEntry> = []
+        for entry in config.worktrees {
+            sorted.push(entry.clone())
+        }
+        sorted.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+        out.push_line("")
+        out.push_line("[worktrees]")
+        for entry in sorted {
+            out.push_line("${format_toml_key(entry.name)} = ${format_toml_str(entry.path)}")
+        }
+    }
+    out.finish()
+}
+
+@derive(Copy, Eq)
+priv enum ConfigSection {
+    Root
+    Worktrees
+    Other
 }
 
 /// Parses `.wsu.toml` content into a `WorkspaceConfig`, defaulting `vcs` to `"git"` when omitted.
 pub fn parse_config(content: str) -> WorkspaceConfig {
     let vcs = "git"
+    let parent: Option<str> = .None
+    let worktree: Option<str> = .None
+    let worktrees: Vec<WorktreeEntry> = []
+    let section = ConfigSection.Root
     for raw_line in content.lines() {
         let line = strip_toml_comment(raw_line).trim()
         if line.is_empty() {
             continue
         }
+        if line.starts_with("[") && line.ends_with("]") && !line.starts_with("[[") {
+            let header = line[1..(line.len() - 1)].trim()
+            section = if header == "worktrees" { ConfigSection.Worktrees } else { ConfigSection.Other }
+            continue
+        }
         let .Some(eq) = find_unquoted_byte(line, '=') else {
             continue
         }
-        let key = line[0..eq].trim()
+        let raw_key = line[0..eq].trim()
         let raw_val = line[(eq + 1)..line.len()].trim()
-        if key == "vcs" {
-            let value = (unquote_toml_str(raw_val) ?? raw_val.clone()).trim()
-            if !value.is_empty() {
-                vcs = move value
+        match section {
+            .Root => {
+                let key = (unquote_toml_str(raw_key) ?? raw_key.clone()).trim()
+                let value = (unquote_toml_str(raw_val) ?? raw_val.clone()).trim()
+                if value.is_empty() {
+                    continue
+                }
+                match key {
+                    "vcs" => vcs = move value
+                    "parent" => parent = .Some(move value)
+                    "worktree" => worktree = .Some(move value)
+                    _ => ()
+                }
             }
+            .Worktrees => {
+                let name = (unquote_toml_str(raw_key) ?? raw_key.clone()).trim()
+                let path = (unquote_toml_str(raw_val) ?? raw_val.clone()).trim()
+                if name.is_empty() || path.is_empty() {
+                    continue
+                }
+                upsert_worktree_entry(mut worktrees, move name, move path)
+            }
+            .Other => ()
         }
     }
-    WorkspaceConfig { vcs }
+    worktrees.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    WorkspaceConfig { vcs, parent, worktree, worktrees }
+}
+
+priv fn upsert_worktree_entry(mut worktrees: Vec<WorktreeEntry>, move name: str, move path: str) {
+    for i in 0..worktrees.len() {
+        if worktrees[i].name == name {
+            worktrees[i].path = move path
+            return
+        }
+    }
+    worktrees.push(WorktreeEntry { name, path })
 }
 
 /// Reads and parses `<root>/.wsu.toml`.
@@ -129,6 +211,24 @@ pub fn create_dir(path: str) needs { std.sys.Fs } fails { wsu.error.WsuError } {
     }
 }
 
+/// Creates `path` and any missing parent directories.
+pub fn make_dir_all(path: str) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        e => fail wsu.error.from_io("failed to create directory '$path'", e)
+    }
+}
+
+/// Resolves `path` to its canonical absolute path (following symlinks).
+pub fn resolve_path(path: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        e => fail wsu.error.from_io("failed to resolve path '$path'", e)
+    }
+}
+
 /// Recursively removes a directory tree at `path`.
 pub fn remove_tree(path: str) needs { std.sys.Fs } fails { wsu.error.WsuError } {
     try {
@@ -199,6 +299,44 @@ pub fn find_unquoted_byte(s: str, target: u8) -> Option<u64> {
         }
     }
     .None
+}
+
+/// Encodes a TOML basic string with escaping for backslashes, quotes, and control characters.
+priv fn format_toml_str(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 2)
+    out.push_byte('"')
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        match b {
+            '\\' => out.push_str("\\\\")
+            '"' => out.push_str("\\\"")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out)
+}
+
+/// Formats a TOML table key bare when it uses only ASCII `[A-Za-z0-9_-]`, or quoted otherwise.
+priv fn format_toml_key(key: str) -> str {
+    if !key.is_empty() && is_bare_toml_key(key) {
+        return key.clone()
+    }
+    format_toml_str(key)
+}
+
+priv fn is_bare_toml_key(key: str) -> bool {
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == '-' || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
 }
 
 /// Decodes a TOML literal (`'...'`) or basic escaped (`"..."`) string value.

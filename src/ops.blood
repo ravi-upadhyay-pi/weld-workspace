@@ -10,6 +10,7 @@ pub fn execute(
         .Remove { repo_name, force } => remove(exec, repo_name, force)?
         .Status { remote } => write_stdout(wsu.git.status_text(workspace_of(exec)?, remote)?)?
         .Init { name, but } => init(exec, name, but)?
+        .Worktree { command: wt } => wsu.worktree.execute(exec, wt)?
     }
 }
 
@@ -102,7 +103,7 @@ priv fn require_no_unsaved_work(
 
 /// Returns `exec` moved to the workspace root containing `.wsu.toml`, so commands work from any subdirectory.
 /// Also reads and validates `.wsu.toml` so unreadable or malformed workspace markers fail early.
-priv fn workspace_of(
+pub fn workspace_of(
     exec: wsu.process.ExecEnv,
 ) -> wsu.process.ExecEnv needs { std.sys.Fs } fails { wsu.error.WsuError } {
     let .Some(root) = wsu.workspace.find_workspace_root(exec.cwd) else {
@@ -122,7 +123,7 @@ priv fn require_absent(
 }
 
 /// Wires the Buck2 checkout of `repo_name` into the workspace `.buckconfig` and `toolchains/BUCK`.
-priv fn wire(root: str, repo_name: str) needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
+pub fn wire(root: str, repo_name: str) needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
     if !wsu.buck2.is_repo(root, repo_name) {
         return
     }
@@ -155,11 +156,11 @@ priv fn git(
     let _ = wsu.process.run(exec, "git", args)?
 }
 
-priv fn info_line(message: str) needs { std.sys.Stdio } fails { wsu.error.WsuError } {
+pub fn info_line(message: str) needs { std.sys.Stdio } fails { wsu.error.WsuError } {
     write_stdout("$message\n")?
 }
 
-priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { wsu.error.WsuError } {
+pub fn write_stdout(text: str) needs { std.sys.Stdio } fails { wsu.error.WsuError } {
     try {
         std.sys.Stdio.write_out(text)?
     } catch {
