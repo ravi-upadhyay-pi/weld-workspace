@@ -1,0 +1,17 @@
+# Runs Buck2 build, tests, and Blood lint on PRs and pushes to main.
+name: Presubmit
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  buck2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ravi-upadhyay-pi/setup-ci/buck2@main
+      - name: Build and test with Buck2
+        run: |
+          # Builds //:lib and //:wsu, then runs //:test and //:lint (downloading Blood via rules_blood).
+          buck2 build //...
+          buck2 test //...

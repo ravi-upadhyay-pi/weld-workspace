@@ -1,0 +1,131 @@
+namespace wsu.cli_tests
+
+/// Asserts that `parse_args` fails with a `cli.Usage` outcome (help, version, or parse error) and returns it.
+priv fn expect_usage(args: Vec<str>) -> cli.Usage needs { std.test.Asserts } {
+    match (try wsu.cli.parse_args(args)) {
+        .Err(u) => u
+        .Ok(_) => {
+            std.test.fail_msg("expected usage outcome, got Ok")
+            cli.refuse("expected usage outcome, got Ok")
+        }
+    }
+}
+
+test "no arguments defaults to status origin" {
+    assert wsu.cli.parse_args([])? == wsu.cli.Command.Status { remote: "origin" }
+}
+
+test "parses all subcommands and flag styles" {
+    assert wsu.cli.parse_args(["status"])? == wsu.cli.Command.Status { remote: "origin" }
+    assert wsu.cli.parse_args(["status", "-r", "upstream"])? == wsu.cli.Command.Status { remote: "upstream" }
+    assert wsu.cli.parse_args(["status", "--remote=fork"])? == wsu.cli.Command.Status { remote: "fork" }
+
+    assert wsu.cli.parse_args(["init", "ws"])? == wsu.cli.Command.Init { name: "ws" }
+
+    assert wsu.cli.parse_args(["add", "my-lib", "-u", "alice"])?
+        == wsu.cli.Command.Add { repo_name: "my-lib", url: "git@github.com:alice/my-lib.git" }
+    assert wsu.cli.parse_args(["add", "my-lib", "-u", "alice", "--https"])?
+        == wsu.cli.Command.Add { repo_name: "my-lib", url: "https://github.com/alice/my-lib.git" }
+    assert wsu.cli.parse_args(["add", "git@github.com:alice/rules-blood.git"])?
+        == wsu.cli.Command.Add { repo_name: "rules-blood", url: "git@github.com:alice/rules-blood.git" }
+    assert wsu.cli.parse_args(["add", "https://github.com/alice/rules-rolldown/"])?
+        == wsu.cli.Command.Add { repo_name: "rules-rolldown", url: "https://github.com/alice/rules-rolldown" }
+    assert wsu.cli.parse_args(["add", "/tmp/repos/shared-lib.git"])?
+        == wsu.cli.Command.Add { repo_name: "shared-lib", url: "/tmp/repos/shared-lib.git" }
+
+    assert wsu.cli.parse_args(["remove", "pkg"])? == wsu.cli.Command.Remove { repo_name: "pkg", force: false }
+    assert wsu.cli.parse_args(["remove", "pkg", "--force"])? == wsu.cli.Command.Remove { repo_name: "pkg", force: true }
+    assert wsu.cli.parse_args(["remove", "-f", "pkg"])? == wsu.cli.Command.Remove { repo_name: "pkg", force: true }
+
+    // Derived cli.Command also parses directly via cli.parse.
+    assert cli.parse<wsu.cli.Cli>(["status", "-r", "upstream"])? == wsu.cli.Cli.Status { remote: "upstream" }
+    assert cli.parse<wsu.cli.Cli>(["init", "ws"])? == wsu.cli.Cli.Init { name: "ws" }
+}
+
+test "help and version flags work globally and per subcommand" {
+    let long_help = expect_usage(["--help"])
+    assert long_help.code == 0
+    assert long_help.kind == cli.UsageKind.Help { level: .Long }
+    let root = cli.show(move long_help)
+    assert root.contains("Usage: wsu [COMMAND]")
+    assert root.contains("Buck2")
+    assert root.contains("Legend: A: ahead, B: behind, D: diverged, S: synced, N: new, *: active branch")
+    assert !root.contains("Bazel")
+    assert !root.contains("create")
+    assert !root.contains("delete")
+    assert !root.contains("rename")
+    assert !root.contains("Cargo")
+    assert !root.contains("pnpm")
+    assert !root.contains("gitbutler")
+
+    let short_help = expect_usage(["-h"])
+    assert short_help.code == 0
+    assert short_help.kind == cli.UsageKind.Help { level: .Short }
+
+    let help_cmd = expect_usage(["help"])
+    assert help_cmd.code == 0
+    assert help_cmd.kind == cli.UsageKind.Help { level: .Long }
+
+    let help_status = expect_usage(["help", "status"])
+    assert help_status.code == 0
+    assert cli.show(move help_status).contains("Usage: wsu status [OPTIONS]")
+
+    let add_help = expect_usage(["add", "--help"])
+    assert add_help.code == 0
+    assert cli.show(move add_help).contains("--user <USER>")
+
+    let remove_help = expect_usage(["remove", "--help"])
+    assert remove_help.code == 0
+    assert cli.show(move remove_help).contains("Remove a repository from workspace\n")
+
+    let v_short = expect_usage(["-V"])
+    assert v_short.code == 0
+    assert v_short.kind == cli.UsageKind.Version
+    assert cli.show(move v_short) == "wsu 0.1.0\n"
+
+    let v_long = expect_usage(["--version"])
+    assert v_long.code == 0
+    assert v_long.kind == cli.UsageKind.Version
+}
+
+test "invalid arguments produce Usage error" {
+    let cases: Vec<Vec<str>> = [
+        ["unknown"]
+        ["add", "pkg"]
+        ["remove"]
+        ["create", "pkg", "-u", "alice"]
+        ["status", "--remote"]
+        ["help", "nonexistent"]
+        ["init", "ws", "--remote"]
+        ["init", "ws", "--user", "alice"]
+        ["add", "pkg", "-u", "alice", "--but"]
+    ]
+    for args in cases {
+        let u = expect_usage(args)
+        assert u.code == 2
+        assert u.kind is .Error { .. }
+    }
+
+    let typo = expect_usage(["statu"])
+    assert typo.code == 2
+    assert cli.show(move typo).contains("tip: a similar subcommand exists: 'status'")
+}
+
+test "directory arguments completed by the shell lose their trailing slash" {
+    assert wsu.cli.parse_args(["remove", "rules-blood/"])? == wsu.cli.Command.Remove { repo_name: "rules-blood", force: false }
+    assert expect_usage(["remove", ""]).code == 2
+}
+
+test "arguments after a double dash are never options" {
+    assert wsu.cli.parse_args(["remove", "--", "-h"])? == wsu.cli.Command.Remove { repo_name: "-h", force: false }
+}
+
+test "rendered CLI help output matches goldens" {
+    provide { std.sys.Host } {
+        golden.assert_golden("golden", "help.golden", cli.show(expect_usage(["--help"])))
+        golden.assert_golden("golden", "add_help.golden", cli.show(expect_usage(["add", "--help"])))
+        golden.assert_golden("golden", "remove_help.golden", cli.show(expect_usage(["remove", "--help"])))
+        golden.assert_golden("golden", "status_help.golden", cli.show(expect_usage(["status", "--help"])))
+        golden.assert_golden("golden", "init_help.golden", cli.show(expect_usage(["init", "--help"])))
+    }
+}

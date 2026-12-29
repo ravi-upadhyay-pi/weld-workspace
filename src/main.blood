@@ -1,0 +1,16 @@
+namespace wsu
+
+/// Binary entry point for `wsu`.
+/// Declares the `Env` and `Stdio` Blood capabilities required to read argv and print errors.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    // `cli.Usage` covers `--help`, `--version`, and parse errors; `cli.report` prints the message and returns its exit code.
+    let cmd = try {
+        wsu.cli.parse_args(args)?
+    } catch {
+        u => return cli.report(u)
+    }
+    let _ = cmd
+    std.sys.Stdio.eprintln("error: command not yet implemented")
+    1
+}

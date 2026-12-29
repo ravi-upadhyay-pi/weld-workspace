@@ -1,0 +1,9 @@
+Initialize a new local workspace
+
+Usage: wsu init <NAME>
+
+Arguments:
+  <NAME>  Workspace directory name
+
+Options:
+  -h, --help  Print help

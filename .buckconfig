@@ -1,0 +1,41 @@
+# Used when this repository is checked out on its own. In a larger workspace, the workspace's
+# `.buckconfig` decides which copy of `rules_blood` to use.
+# Cells define named directory roots that Buck2 can load targets and Starlark files from.
+[cells]
+workspace_utils = .
+rules_blood = rules_blood
+blood_golden = blood_golden
+prelude = prelude
+none = none
+
+# Fetch `rules_blood` and `blood_golden` from Git and use the prelude bundled inside the `buck2` binary.
+[external_cells]
+rules_blood = git
+blood_golden = git
+prelude = bundled
+
+[external_cell_rules_blood]
+git_origin = https://github.com/ravi-upadhyay-pi/rules-blood.git
+commit_hash = 7a15d2b0ffe7b8c1379d89d8aeb3b05ec63ec0fd
+
+[external_cell_blood_golden]
+git_origin = https://github.com/ravi-upadhyay-pi/blood-golden.git
+commit_hash = 2ec880759994cb5a2cefdff4ad9a1589d6624721
+
+# Cell aliases expected by Buck2's bundled prelude. `toolchains = none` works without a
+# local `toolchains/BUCK` because `rules_blood` provides its own default Blood toolchain.
+[cell_aliases]
+toolchains = none
+config = prelude
+ovr_config = prelude
+fbcode = none
+fbsource = none
+fbcode_macros = none
+buck = none
+
+# Assign all targets and build actions in this cell to the prelude's default host platform.
+[parser]
+target_platform_detector_spec = target:workspace_utils//...->prelude//platforms:default
+
+[build]
+execution_platforms = prelude//platforms:default

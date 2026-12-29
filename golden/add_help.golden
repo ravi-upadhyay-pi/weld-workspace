@@ -1,0 +1,11 @@
+Clone an existing repository and update workspace
+
+Usage: wsu add [OPTIONS] <REPO_NAME>
+
+Arguments:
+  <REPO_NAME>  Repository name (cloned via SSH by default) or full Git URL
+
+Options:
+  -u, --user <USER>  GitHub username (required unless <REPO_NAME> is a URL)
+      --https        Use HTTPS instead of SSH when resolving a GitHub repo name
+  -h, --help         Print help

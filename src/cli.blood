@@ -1,0 +1,165 @@
+namespace wsu.cli
+
+// Raw CLI schema derived by Blood's `@derive(cli.Command)`. Doc comments (`///`) on this
+// enum and its variants/fields become the rendered `--help` text; `parse_args` validates
+// and normalizes `Cli` into `Command`.
+/// Workspace utilities for managing Git repositories in Buck2 workspaces
+@derive(Eq, Show, cli.Command)
+@cli.Command(
+    name: "wsu",
+    version: "wsu 0.1.0",
+    after_help: "Legend: A: ahead, B: behind, D: diverged, S: synced, N: new, *: active branch",
+)
+pub enum Cli {
+    /// Clone an existing repository and update workspace
+    Add {
+        /// Repository name (cloned via SSH by default) or full Git URL
+        @cli.Command(positional: true, value_name: "REPO_NAME")
+        target: str
+        /// GitHub username (required unless <REPO_NAME> is a URL)
+        @cli.Command(short: "u", value_name: "USER")
+        user: Option<str>
+        /// Use HTTPS instead of SSH when resolving a GitHub repo name
+        https: bool
+    }
+    /// Remove a repository from workspace
+    Remove {
+        /// Repository name to remove from workspace
+        @cli.Command(positional: true, value_name: "REPO_NAME")
+        repo_name: str
+        /// Remove even if that discards work
+        @cli.Command(short: "f")
+        force: bool
+    }
+    /// Show status of all git repos in workspace
+    Status {
+        /// Git remote name
+        @cli.Command(short: "r", default: "origin", value_name: "REMOTE")
+        remote: str
+    }
+    /// Initialize a new local workspace
+    Init {
+        /// Workspace directory name
+        @cli.Command(positional: true, value_name: "NAME")
+        name: str
+    }
+    /// Print this message or the help of the given subcommand(s)
+    Help {
+        /// Subcommand path to print help for
+        @cli.Command(positional: true, value_name: "COMMAND")
+        command: Vec<str>
+    }
+}
+
+/// Resolved CLI command for `wsu`.
+@derive(Eq, Show)
+pub enum Command {
+    Add { repo_name: str, url: str }
+    Remove { repo_name: str, force: bool }
+    Status { remote: str }
+    Init { name: str }
+}
+
+/// Returns the `cli.Spec` for `wsu`, allowing `wsu` with no subcommand to default to `status`.
+pub fn spec() -> cli.Spec {
+    cli.with_usage_lines(cli.describe<Cli>("wsu"), ["wsu [COMMAND]"])
+}
+
+/// Parses command-line arguments (excluding argv[0], matching `std.os.args()`).
+/// Help, version, and invalid-argument outcomes fail with `cli.Usage` for `cli.report`.
+pub fn parse_args(args: Vec<str>) -> Command fails { cli.Usage } {
+    // Handle bare `wsu` before invoking `cli.parse_spec`, which otherwise requires a subcommand.
+    if args.is_empty() {
+        return .Status { remote: "origin" }
+    }
+    match cli.parse_spec<Cli>(spec(), args)? {
+        .Add { target, user, https } => resolve_add(target, user, https)?
+        .Remove { repo_name, force } => {
+            // Strip trailing slashes from shell tab-completed directory names.
+            let cleaned = strip_trailing_slashes(repo_name)
+            if cleaned.is_empty() {
+                fail usage_error("missing required argument <REPO_NAME> for 'remove'")
+            }
+            .Remove { repo_name: move cleaned, force }
+        }
+        .Status { remote } => .Status { remote }
+        .Init { name } => {
+            let cleaned = strip_trailing_slashes(name)
+            if cleaned.is_empty() {
+                fail usage_error("missing required argument <NAME> for 'init'")
+            }
+            .Init { name: move cleaned }
+        }
+        .Help { command } => fail help_usage(command)
+    }
+}
+
+/// Normalizes `wsu add` into a `(repo_name, url)` pair from either a full Git URL or a GitHub owner/repo shorthand.
+priv fn resolve_add(target: str, user: Option<str>, https: bool) -> Command fails { cli.Usage } {
+    let repo = strip_trailing_slashes(target)
+    if repo.is_empty() {
+        fail usage_error("missing required argument <REPO_NAME> for 'add'")
+    }
+    if is_git_url(repo) {
+        let repo_name = repo_name_from_url(repo)
+        if repo_name.is_empty() {
+            fail usage_error("cannot derive repository name from '$repo'")
+        }
+        return .Add { repo_name: move repo_name, url: move repo }
+    }
+    let .Some(owner) = user else {
+        fail usage_error("missing required option --user <USER> for 'add' (or pass a full repository URL)")
+    }
+    let host = if https { "https://github.com/" } else { "git@github.com:" }
+    .Add { url: "$host$owner/$repo.git", repo_name: move repo }
+}
+
+/// Builds a `cli.Usage` outcome for `wsu help [COMMAND...]`, or exit code 2 if any topic segment is unknown.
+priv fn help_usage(topic: Vec<str>) -> cli.Usage {
+    let s = spec()
+    let cmd_id = cli.ROOT_CMD
+    for name in topic {
+        let .Some(child_id) = s.find_child(cmd_id, name) else {
+            let err = cli.ParseError.UnknownSubcommand { cmd: cmd_id, name: name.clone(), suggestion: .None }
+            return cli.Usage {
+                message: cli.render_error(s, err, .Clap)
+                usage: cli.usage(s, cmd_id)
+                code: 2
+                kind: .Error { err }
+            }
+        }
+        cmd_id = child_id
+    }
+    cli.Usage {
+        message: cli.help(s, cmd_id, .Long)
+        usage: cli.usage(s, cmd_id)
+        code: 0
+        kind: .Help { level: .Long }
+    }
+}
+
+/// Formats a validation failure as a `cli.Usage` error (exit code 2) matching `cli.parse_spec` output.
+priv fn usage_error(message: str) -> cli.Usage {
+    let s = spec()
+    let err = cli.ParseError.Custom { cmd: cli.ROOT_CMD, message: message.clone() }
+    cli.Usage {
+        message: cli.render_error(s, err, .Clap)
+        usage: cli.usage(s, cli.ROOT_CMD)
+        code: 2
+        kind: .Error { err }
+    }
+}
+
+priv fn strip_trailing_slashes(value: str) -> str {
+    value[0..std.text.rskip_bytes(value, value.len(), { b => b == '/' })].clone()
+}
+
+priv fn is_git_url(repo: str) -> bool {
+    repo.contains(":") || repo.starts_with("/") || repo.starts_with("./") || repo.starts_with("../")
+}
+
+priv fn repo_name_from_url(url: str) -> str {
+    let start = std.text.rskip_bytes(url, url.len(), { b => b != '/' && b != ':' })
+    let base = url[start..url.len()].clone()
+    std.text.strip_suffix(base, ".git") ?? base
+}
