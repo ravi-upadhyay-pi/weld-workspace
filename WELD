@@ -3,11 +3,11 @@ repo(name = "workspace_utils")
 git_dep(
     name = "rules_blood",
     url = "https://github.com/ravi-upadhyay-pi/rules-blood.git",
-    rev = "bd5bf56e4dd24cbd3f708963f4e66606560b4331",
+    rev = "660ae0525349c9dd3f708963f4e66606560b4331",
 )
 
 git_dep(
     name = "blood_golden",
     url = "https://github.com/ravi-upadhyay-pi/blood-golden.git",
-    rev = "87c70ea4b9b7ad89910bbeea688d89bc5d0ae7f5",
+    rev = "f1685e913add64864bebc4bc087c377dc82514e3",
 )

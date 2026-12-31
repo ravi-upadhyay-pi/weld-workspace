@@ -1,4 +1,4 @@
-load("@rules_blood//weld:defs.bzl", "blood_binary", "blood_library", "blood_lint", "blood_test")
+load("@rules_blood//rules:defs.bzl", "blood_binary", "blood_library", "blood_lint", "blood_test")
 
 # Blood capability effects granted to `wsu` packages (wall clock, env vars, filesystem, subprocesses, stdio).
 CAPS = [
