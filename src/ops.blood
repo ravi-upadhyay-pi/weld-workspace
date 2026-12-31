@@ -14,31 +14,28 @@ pub fn execute(
     }
 }
 
-/// Creates a new plain-directory Buck2 workspace with `.wsu.toml`, starter `.buckconfig`,
-/// `.buckroot`, `toolchains/BUCK`, and `README.md`.
+/// Creates a new plain-directory Weld workspace with `.wsu.toml`, starter `WELD`, and `README.md`.
 priv fn init(
     exec: wsu.process.ExecEnv,
     name: str,
     but: bool,
-) needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
     if wsu.workspace.find_workspace_root(exec.cwd) is .Some(_) {
         fail wsu.error.msg("This command must be run outside of an existing workspace.")
     }
     require_absent(exec, name)?
+    wsu.weld.require_weld(exec)?
     info_line("Initializing workspace '$name'...")?
     let workspace = exec.with_cwd(exec.path(name))
     wsu.workspace.create_dir(workspace.cwd)?
     let vcs = if but { "but" } else { "git" }
     wsu.workspace.write_config(workspace.cwd, wsu.workspace.WorkspaceConfig { vcs })?
     wsu.workspace.write_text(workspace.path("README.md"), "# $name\n")?
-    wsu.workspace.write_text(workspace.path(".buckroot"), "")?
-    wsu.workspace.write_text(workspace.path(".buckconfig"), wsu.buck2.starter_buckconfig())?
-    wsu.workspace.create_dir(workspace.path("toolchains"))?
-    wsu.workspace.write_text(workspace.path("toolchains/BUCK"), "")?
+    wsu.workspace.write_text(workspace.path("WELD"), wsu.weld.starter_manifest())?
     info_line("Success.")?
 }
 
-/// Clones `url` into `<workspace>/<repo_name>` and wires it into `.buckconfig` if it is a Buck2 repo.
+/// Clones `url` into `<workspace>/<repo_name>` and wires it into `WELD` if it is a Weld repo.
 /// In `vcs = "but"` workspaces, forces file-backed Git refs during clone and initializes GitButler.
 priv fn add(
     exec: wsu.process.ExecEnv,
@@ -55,7 +52,7 @@ priv fn add(
     } else {
         git(workspace, ["clone", "--", url.clone(), repo_name.clone()])?
     }
-    wire(workspace.cwd, repo_name)?
+    wire(workspace, workspace.cwd, repo_name)?
     if use_but {
         info_line("Setting up GitButler in '$repo_name'...")?
         wsu.gitbutler.setup_repo(workspace.with_cwd(workspace.path(repo_name)), repo_name)?
@@ -63,7 +60,7 @@ priv fn add(
     info_line("Success.")?
 }
 
-/// Unwires `repo_name` from `.buckconfig` and removes its cloned directory (blocking on unsaved work unless `force` is set).
+/// Unwires `repo_name` from `WELD` and removes its cloned directory (blocking on unsaved work unless `force` is set).
 priv fn remove(
     exec: wsu.process.ExecEnv,
     repo_name: str,
@@ -84,7 +81,7 @@ priv fn remove(
         info_line("Removing repository '$target'...")?
         wsu.workspace.remove_tree(repo_dir)?
     } else if !was_wired {
-        fail wsu.error.msg("'$repo_name' is not a repository or a Buck2 override in this workspace.")
+        fail wsu.error.msg("'$repo_name' is not a repository or a Weld override in this workspace.")
     }
     info_line("Success.")?
 }
@@ -122,30 +119,25 @@ priv fn require_absent(
     }
 }
 
-/// Wires the Buck2 checkout of `repo_name` into the workspace `.buckconfig` and `toolchains/BUCK`.
-pub fn wire(root: str, repo_name: str) needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
-    if !wsu.buck2.is_repo(root, repo_name) {
+/// Wires the Weld checkout of `repo_name` into the workspace `WELD`.
+pub fn wire(
+    exec: wsu.process.ExecEnv,
+    root: str,
+    repo_name: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
+    if !wsu.weld.is_repo(root, repo_name) {
         return
     }
-    let outcome = wsu.buck2.add_to_workspace(root, repo_name)?
-    info_line("Added Buck2 cell '${outcome.cell_name}' ($repo_name) to workspace .buckconfig.")?
-    for warning in outcome.warnings {
-        std.sys.Stdio.eprintln("warning: $warning")
-    }
+    let outcome = wsu.weld.add_to_workspace(exec, root, repo_name)?
+    info_line("Added Weld repo '${outcome.repo_name}' ($repo_name) to WELD.")?
 }
 
 /// Undoes `wire`. Returns false when nothing pointed at `repo_name`.
 priv fn unwire(root: str, repo_name: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
-    let .Some(outcome) = wsu.buck2.remove_from_workspace(root, repo_name)? else {
+    if !wsu.weld.remove_from_workspace(root, repo_name)? {
         return false
     }
-    info_line("Removed Buck2 cell override for '$repo_name' from workspace .buckconfig.")?
-    for warning in outcome.warnings {
-        std.sys.Stdio.eprintln("warning: $warning")
-    }
-    if !outcome.leftovers.is_empty() {
-        info_line("Note: .buckconfig still refers to '$repo_name' in: ${std.text.join(outcome.leftovers, ", ")}. Update these by hand.")?
-    }
+    info_line("Removed Weld repo override for '$repo_name' from WELD.")?
     true
 }
 

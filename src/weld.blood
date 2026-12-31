@@ -1,0 +1,303 @@
+namespace wsu.weld
+
+priv const MANIFEST: str = "WELD"
+// Reversible comment markers placed above `local_repo(...)` lines in `WELD`:
+//   `# wsu:local:<repo_id>`   — local path override managed by `wsu`
+//   `# wsu:original:<line>`   — prior hand-written entry restored on `wsu remove`
+priv const LOCAL_MARKER: str = "# wsu:local:"
+priv const ORIGINAL_MARKER: str = "# wsu:original:"
+priv const STARTER_WORKSPACE: str = "# Weld workspace overrides managed by wsu.\n"
+
+/// A repository override in `WELD` pointing at a local directory.
+@derive(Eq, Show)
+pub struct WeldOverride {
+    pub repo_name: str
+    pub path: str
+    /// Whether `wsu` added the entry.
+    pub managed: bool
+}
+
+/// Outcome of wiring a Weld repository into `WELD`.
+@derive(Eq, Show)
+pub struct WireResult {
+    pub repo_name: str
+}
+
+/// Parsed fields of a single-line `local_repo(name = "...", path = "...")` call.
+priv struct LocalRepoCall {
+    repo_name: str
+    path: str
+}
+
+/// One line from a `WELD` document with its optional parsed `local_repo` call.
+priv struct ManifestLine {
+    text: str
+    entry: Option<LocalRepoCall>
+}
+
+/// Starter `WELD` written by `wsu init` and `wsu worktree new`.
+pub fn starter_manifest() -> str {
+    STARTER_WORKSPACE
+}
+
+/// Returns true when `<root>/<repo_name>/WELD` exists.
+pub fn is_repo(root: str, repo_name: str) -> bool needs { std.sys.Fs } {
+    wsu.workspace.path_exists(std.path.join(std.path.join(root, repo_name), MANIFEST))
+}
+
+/// Ensures the `weld` CLI binary is available on `PATH` (or via `ExecEnv.bin_overrides`).
+pub fn require_weld(
+    exec: wsu.process.ExecEnv,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    if wsu.process.try_run(exec, "weld", ["--version"]) is .None {
+        fail wsu.error.msg("weld binary not found on PATH; install weld and ensure it is on PATH")
+    }
+}
+
+/// Resolves the sanitized repository name via `weld repo inspect --dir <repo_dir> --json`.
+/// Falls back to the sanitized directory name when `"name"` is empty or omitted.
+pub fn resolve_repo_name(
+    exec: wsu.process.ExecEnv,
+    root: str,
+    repo_name: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    require_weld(exec)?
+    let repo_dir = std.path.join(root, repo_name)
+    let output = wsu.process.run(exec, "weld", ["repo", "inspect", "--dir", repo_dir, "--json"])?
+    parse_repo_inspect_name(output)? ?? wsu.workspace.sanitize_name(repo_name, "_", "repo")
+}
+
+/// Returns the local path overrides declared in `<root>/WELD`.
+pub fn workspace_overrides(root: str) -> Vec<WeldOverride> needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    parse_workspace_overrides(wsu.workspace.read_text_or_empty(std.path.join(root, MANIFEST))?)
+}
+
+/// Wires `<root>/<repo_name>` into `<root>/WELD`.
+pub fn add_to_workspace(
+    exec: wsu.process.ExecEnv,
+    root: str,
+    repo_name: str,
+) -> WireResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    let repo_id = resolve_repo_name(exec, root, repo_name)?
+    let workspace_path = std.path.join(root, MANIFEST)
+    let current = wsu.workspace.read_text_or_empty(workspace_path)?
+    let normalized_path = wsu.workspace.normalize_rel_path(repo_name)
+    wsu.workspace.write_text(workspace_path, add_override_to_content(current, repo_id, normalized_path))?
+    WireResult { repo_name: repo_id }
+}
+
+/// Removes overrides pointing at `repo_name` from `<root>/WELD`.
+/// Returns false when no entry pointed at `repo_name`.
+pub fn remove_from_workspace(
+    root: str,
+    repo_name: str,
+) -> bool needs { std.sys.Fs } fails { wsu.error.WsuError } {
+    let workspace_path = std.path.join(root, MANIFEST)
+    let content = wsu.workspace.read_text_or_empty(workspace_path)?
+    let normalized_path = wsu.workspace.normalize_rel_path(repo_name)
+    if !has_override_at_path(parse_lines(content), normalized_path) {
+        return false
+    }
+    wsu.workspace.write_text(workspace_path, remove_override_from_content(content, normalized_path))?
+    true
+}
+
+/// Extracts and sanitizes `"name"` from `weld repo inspect --json` output.
+pub fn parse_repo_inspect_name(json_text: str) -> Option<str> fails { wsu.error.WsuError } {
+    let doc = try {
+        std.json.Doc.parse(json_text)?
+    } catch {
+        std.json.Bad { .. } => fail wsu.error.msg("invalid JSON from 'weld repo inspect'")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .None
+    }
+    let .Some(name_node) = root.get("name") else {
+        return .None
+    }
+    let .Some(raw_name) = name_node.as_str() else {
+        return .None
+    }
+    let trimmed = raw_name.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    .Some(wsu.workspace.sanitize_name(trimmed, "_", "repo"))
+}
+
+/// Parses `local_repo(...)` overrides from `WELD` content.
+pub fn parse_workspace_overrides(content: str) -> Vec<WeldOverride> {
+    let lines = parse_lines(content)
+    let overrides: Vec<WeldOverride> = []
+    for i in 0..lines.len() {
+        let .Some(call) = lines[i].entry.clone() else {
+            continue
+        }
+        let managed = i > 0 && lines[i - 1].text.trim() == "$LOCAL_MARKER${call.repo_name}"
+        overrides.push(WeldOverride { repo_name: call.repo_name, path: call.path, managed })
+    }
+    overrides
+}
+
+/// Adds or promotes `local_repo(name = "<repo_id>", path = "<repo_path>")`, preserving any overwritten entry.
+pub fn add_override_to_content(content: str, repo_id: str, repo_path: str) -> str {
+    let lines = parse_lines(remove_override_from_content(content, repo_path))
+    let marker = "$LOCAL_MARKER$repo_id"
+    let call_line = format_local_repo(repo_id, repo_path)
+    if lines.is_empty() {
+        return join_lines([marker, call_line])
+    }
+    let insert_after: u64 = 0
+    let has_target = false
+    for i in 0..lines.len() {
+        if !lines[i].text.trim().is_empty() {
+            insert_after = i
+        }
+        if lines[i].entry is .Some(call) && call.repo_name == repo_id {
+            has_target = true
+        }
+    }
+    let emitted = false
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if line.entry is .Some(call) && call.repo_name == repo_id {
+            let was_managed = pop_matching_line(mut out, marker)
+            if !emitted {
+                if !was_managed {
+                    out.push("$ORIGINAL_MARKER${line.text.trim()}")
+                }
+                out.push(marker.clone())
+                out.push(call_line.clone())
+                emitted = true
+            }
+            continue
+        }
+        out.push(line.text.clone())
+        if i == insert_after && !has_target {
+            out.push(marker.clone())
+            out.push(call_line.clone())
+        }
+    }
+    join_lines(out)
+}
+
+/// Removes `local_repo(...)` entries pointing at `repo_path` and restores any prior hand-written entry.
+pub fn remove_override_from_content(content: str, repo_path: str) -> str {
+    let lines = parse_lines(content)
+    if !has_override_at_path(lines, repo_path) {
+        return content.clone()
+    }
+    let out: Vec<str> = []
+    for line in lines {
+        if line.entry.clone() is .Some(call) && paths_match(call.path, repo_path) {
+            let _ = pop_matching_line(mut out, "$LOCAL_MARKER${call.repo_name}")
+            if !out.is_empty() && restore_original(out[out.len() - 1].trim(), call.repo_name) is .Some(original) {
+                out.truncate(out.len() - 1)
+                out.push(move original)
+            }
+        } else {
+            out.push(line.text.clone())
+        }
+    }
+    join_lines(out)
+}
+
+priv fn format_local_repo(repo_id: str, repo_path: str) -> str {
+    "local_repo(name = ${wsu.workspace.format_toml_str(repo_id)}, path = ${wsu.workspace.format_toml_str(repo_path)})"
+}
+
+priv fn pop_matching_line(mut out: Vec<str>, expected: str) -> bool {
+    if out.is_empty() || out[out.len() - 1].trim() != expected {
+        return false
+    }
+    out.truncate(out.len() - 1)
+    true
+}
+
+priv fn parse_lines(content: str) -> Vec<ManifestLine> {
+    let parsed: Vec<ManifestLine> = []
+    for raw_line in content.lines() {
+        let stripped = wsu.workspace.strip_toml_comment(raw_line).trim()
+        parsed.push(ManifestLine { text: raw_line.clone(), entry: parse_local_repo(stripped) })
+    }
+    parsed
+}
+
+priv fn parse_local_repo(line: str) -> Option<LocalRepoCall> {
+    let .Ok(after_open) = (try std.text.strip_prefix(line, "local_repo(")) else {
+        return .None
+    }
+    if !after_open.ends_with(")") {
+        return .None
+    }
+    let rest = after_open[0..(after_open.len() - 1)].clone()
+    let repo_name: Option<str> = .None
+    let repo_path: Option<str> = .None
+    while !rest.is_empty() {
+        let (arg, tail) = match wsu.workspace.find_unquoted_byte(rest, ',') {
+            .Some(comma) => (rest[0..comma].clone(), rest[(comma + 1)..rest.len()].clone())
+            .None => (rest.clone(), "")
+        }
+        rest = move tail
+        let trimmed_arg = arg.trim()
+        if trimmed_arg.is_empty() {
+            continue
+        }
+        let .Some(eq) = wsu.workspace.find_unquoted_byte(trimmed_arg, '=') else {
+            return .None
+        }
+        let key = trimmed_arg[0..eq].trim()
+        let raw_value = trimmed_arg[(eq + 1)..trimmed_arg.len()].trim()
+        let .Some(value) = wsu.workspace.unquote_toml_str(raw_value) else {
+            return .None
+        }
+        if key == "name" {
+            repo_name = .Some(move value)
+        } else if key == "path" {
+            repo_path = .Some(move value)
+        }
+    }
+    let .Some(name) = repo_name else {
+        return .None
+    }
+    let .Some(path) = repo_path else {
+        return .None
+    }
+    if name.is_empty() || path.is_empty() {
+        return .None
+    }
+    .Some(LocalRepoCall { repo_name: move name, path: move path })
+}
+
+priv fn has_override_at_path(lines: Vec<ManifestLine>, repo_path: str) -> bool {
+    for line in lines {
+        if line.entry is .Some(call) && paths_match(call.path, repo_path) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn paths_match(left: str, right: str) -> bool {
+    wsu.workspace.normalize_rel_path(left) == wsu.workspace.normalize_rel_path(right)
+}
+
+priv fn restore_original(marker_line: str, repo_id: str) -> Option<str> {
+    let .Ok(rest) = (try std.text.strip_prefix(marker_line, ORIGINAL_MARKER)) else {
+        return .None
+    }
+    let .Some(call) = parse_local_repo(wsu.workspace.strip_toml_comment(rest).trim()) else {
+        return .None
+    }
+    if call.repo_name == repo_id {
+        .Some(move rest)
+    } else {
+        .None
+    }
+}
+
+priv fn join_lines(lines: Vec<str>) -> str {
+    if lines.is_empty() { "" } else { "${std.text.join(lines, "\n")}\n" }
+}

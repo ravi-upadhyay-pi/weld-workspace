@@ -1,4 +1,4 @@
-Workspace utilities for managing Git repositories in Buck2 workspaces
+Workspace utilities for managing Git repositories in Weld workspaces
 
 Usage: wsu [COMMAND]
 

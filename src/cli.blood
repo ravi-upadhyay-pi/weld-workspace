@@ -37,7 +37,7 @@ pub enum WorktreeCli {
     }
 }
 
-/// Workspace utilities for managing Git repositories in Buck2 workspaces
+/// Workspace utilities for managing Git repositories in Weld workspaces
 @derive(Eq, Show, cli.Command)
 @cli.Command(
     name: "wsu",

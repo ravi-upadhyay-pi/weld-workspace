@@ -302,7 +302,7 @@ pub fn find_unquoted_byte(s: str, target: u8) -> Option<u64> {
 }
 
 /// Encodes a TOML basic string with escaping for backslashes, quotes, and control characters.
-priv fn format_toml_str(value: str) -> str {
+pub fn format_toml_str(value: str) -> str {
     let out = std.bytes.Bytes.with_capacity(value.len() + 2)
     out.push_byte('"')
     for i in 0..value.len() {
@@ -321,7 +321,7 @@ priv fn format_toml_str(value: str) -> str {
 }
 
 /// Formats a TOML table key bare when it uses only ASCII `[A-Za-z0-9_-]`, or quoted otherwise.
-priv fn format_toml_key(key: str) -> str {
+pub fn format_toml_key(key: str) -> str {
     if !key.is_empty() && is_bare_toml_key(key) {
         return key.clone()
     }

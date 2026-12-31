@@ -93,15 +93,90 @@ priv fn with_git_spy(env: wsu.process.ExecEnv, spy: GitSpy) -> wsu.process.ExecE
     out
 }
 
-/// Filters any directory containing a real host `but` binary out of `PATH` so tests never touch host GitButler.
-priv fn path_without_but() -> str needs { std.sys.Env, std.sys.Fs } {
+/// Paths for a stub `weld` script that records working directory and arguments during tests.
+priv struct WeldSpy {
+    bin_dir: str
+    log_file: str
+}
+
+/// Installs an executable fake `weld` script on its own bin directory that logs `<cwd>|<args>`.
+priv fn setup_weld_spy(base: str) -> WeldSpy needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, wsu.error.WsuError } {
+    let bin_dir = std.path.join(base, "_weldspy/bin")
+    std.sys.Fs.make_dir_all(bin_dir)?
+    let log_file = std.path.join(base, "_weldspy/weld.log")
+    let wrapper = std.path.join(bin_dir, "weld")
+    std.sys.write_text(
+        wrapper,
+        r#"#!/usr/bin/env sh
+set -u
+LOG="${WELD_SPY_LOG:-}"
+if [ -n "$LOG" ]; then
+  printf '%s|%s\n' "$(pwd)" "$*" >> "$LOG"
+fi
+if [ "${WELD_SPY_FAIL:-0}" != "0" ]; then
+  echo "weld failed" >&2
+  exit 1
+fi
+case "${1:-}" in
+  repo)
+    dir=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "--dir" ]; then
+        dir="$arg"
+        break
+      fi
+      prev="$arg"
+    done
+    name=""
+    if [ -f "$dir/WELD" ]; then
+      name=$(sed -nE 's/.*name[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$dir/WELD" | head -n 1)
+    fi
+    printf '{"name":"%s"}\n' "$name"
+    exit 0
+    ;;
+esac
+echo "weld 0.1.0"
+exit 0
+"#,
+    )?
+    let _ = wsu.process.run(wsu.process.ExecEnv { cwd: "" }, "chmod", ["+x", wrapper])?
+    WeldSpy {
+        bin_dir: move bin_dir
+        log_file: move log_file
+    }
+}
+
+/// Prepends `spy.bin_dir` to `PATH` inside `env.extra_env` and enables `WELD_SPY_LOG` recording.
+priv fn with_weld_spy(env: wsu.process.ExecEnv, spy: WeldSpy) -> wsu.process.ExecEnv {
+    let out = env.clone()
+    let updated_path = false
+    for i in 0..out.extra_env.len() {
+        if out.extra_env[i].key == "PATH" {
+            let current = out.extra_env[i].value.clone()
+            out.extra_env[i].value = if current.is_empty() { spy.bin_dir.clone() } else { "${spy.bin_dir}:$current" }
+            updated_path = true
+            break
+        }
+    }
+    if !updated_path {
+        out.extra_env.push(wsu.process.EnvVar { key: "PATH", value: spy.bin_dir.clone() })
+    }
+    out.extra_env.push(wsu.process.EnvVar { key: "WELD_SPY_LOG", value: spy.log_file.clone() })
+    out
+}
+
+/// Filters directories containing real host `but` or `weld` binaries out of `PATH` for deterministic tests.
+priv fn path_without_host_tools() -> str needs { std.sys.Env, std.sys.Fs } {
     let current = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
     let kept: Vec<str> = []
     for dir in current.split(":") {
         if dir.is_empty() {
             continue
         }
-        if !wsu.workspace.path_exists(std.path.join(dir, "but")) {
+        let has_but = wsu.workspace.path_exists(std.path.join(dir, "but"))
+        let has_weld = wsu.workspace.path_exists(std.path.join(dir, "weld"))
+        if !has_but && !has_weld {
             kept.push(dir.clone())
         }
     }
@@ -133,16 +208,20 @@ priv fn test_exec_env(
 }
 
 priv fn test_exec(workdir: str) -> wsu.process.ExecEnv needs { std.sys.Env, std.sys.Fs } {
-    test_exec_env(workdir, path_without_but(), [])
+    test_exec_env(workdir, path_without_host_tools(), [])
 }
 
-/// Builds an `ExecEnv` with `fake.bin_dir` prepended to a host-`but`-free `PATH` for deterministic GitButler tests.
+priv fn test_exec_weld(workdir: str, spy: WeldSpy) -> wsu.process.ExecEnv needs { std.sys.Env, std.sys.Fs } {
+    with_weld_spy(test_exec(workdir), spy)
+}
+
+/// Builds an `ExecEnv` with `fake.bin_dir` prepended to a host-tool-free `PATH` for deterministic GitButler tests.
 priv fn test_exec_but(
     workdir: str,
     fake: FakeBut,
     extra_vars: Vec<wsu.process.EnvVar>,
 ) -> wsu.process.ExecEnv needs { std.sys.Env, std.sys.Fs } {
-    let base_path = path_without_but()
+    let base_path = path_without_host_tools()
     let path_env = if base_path.is_empty() { fake.bin_dir.clone() } else { "${fake.bin_dir}:$base_path" }
     let vars: Vec<wsu.process.EnvVar> = [
         wsu.process.EnvVar { key: "FAKE_BUT_LOG", value: fake.log_file.clone() }
@@ -255,114 +334,106 @@ priv fn make_bare_repo(
     bare
 }
 
-test "init creates a ready-to-build plain-directory Buck2 workspace" {
+test "init creates a ready-to-build plain-directory Weld workspace" {
     provide { std.sys.Host } {
+        // Arrange: temp dir with stubbed weld on PATH.
         let tmp = std.r#test.TempDir.with_prefix("wsu-init-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = tmp.path()
+        let spy = setup_weld_spy(base)?
 
-        let _ = run_wsu_ok(base, ["init", "local-ws"])?
+        // Act: initialize a new workspace and inspect status.
+        let _ = run_wsu_with_env(test_exec_weld(base, spy), ["init", "local-ws"])?
         let local_ws = std.path.join(base, "local-ws")
+        let empty_status = run_wsu_ok(local_ws, ["status"])?
+        let err_inside = run_wsu_err_with_env(test_exec_weld(local_ws, spy), ["init", "ws2"])?
+        let err_exists = run_wsu_err_with_env(test_exec_weld(base, spy), ["init", "local-ws"])?
+
+        // Assert: workspace has only wsu/Weld starter files and weld --version was verified.
         assert std.sys.Fs.read_text(std.path.join(local_ws, ".wsu.toml"))? == "vcs = \"git\"\n"
         assert std.sys.Fs.exists(std.path.join(local_ws, "README.md"))?
-        assert std.sys.Fs.exists(std.path.join(local_ws, ".buckroot"))?
-        assert std.sys.Fs.read_text(std.path.join(local_ws, "toolchains/BUCK"))? == ""
+        assert std.sys.Fs.read_text(std.path.join(local_ws, "WELD"))? == "# Weld workspace overrides managed by wsu.\n"
+        assert !std.sys.Fs.exists(std.path.join(local_ws, "toolchains"))?
         assert !std.sys.Fs.exists(std.path.join(local_ws, ".git"))?
-        let buckcfg = std.sys.Fs.read_text(std.path.join(local_ws, ".buckconfig"))?
-        assert buckcfg.contains("[cells]\nroot = .\ntoolchains = toolchains\nprelude = prelude\nnone = none\n")
-        assert buckcfg.contains("[external_cells]\nprelude = bundled\n")
-        assert buckcfg.contains("[cell_aliases]\nconfig = prelude\n")
-        assert buckcfg.contains("target_platform_detector_spec = target:root//...->prelude//platforms:default\n")
-        assert buckcfg.contains("[build]\nexecution_platforms = prelude//platforms:default\n")
-        assert buckcfg.contains("[project]\nignore = .git\n")
-
-        // Empty workspace status succeeds cleanly with no rows.
-        assert run_wsu_ok(local_ws, ["status"])?.is_empty()
-
-        let err_inside = run_wsu_err(local_ws, ["init", "ws2"])?
+        assert read_log_or_empty(spy.log_file)?.contains("|--version\n")
+        assert empty_status.is_empty()
         assert err_inside.contains("outside of an existing workspace")
-
-        let err_exists = run_wsu_err(base, ["init", "local-ws"])?
         assert err_exists.contains("already exists")
     }
 }
 
-test "init and add wire Buck2 repos external_cells toolchains and plain repos" {
+test "init and add error clearly when weld binary is missing on PATH" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("wsu-buck2-ws-")?
+        // Arrange: workspace initialized with weld present, plus bare Weld and plain repos.
+        let tmp = std.r#test.TempDir.with_prefix("wsu-no-weld-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = tmp.path()
+        let spy = setup_weld_spy(base)?
+        let real_weld_remote = make_bare_repo(base, "real-lib", [("WELD", "repo(name = \"real_lib\")\n")])?
+        let plain_remote = make_bare_repo(base, "plain-notes", [("README.md", "# plain\n")])?
+        let _ = run_wsu_with_env(test_exec_weld(base, spy), ["init", "ws"])?
+        let ws = std.path.join(base, "ws")
 
+        // Act: run init, Weld-repo add, and plain-repo add without weld on PATH.
+        let init_err = run_wsu_err(base, ["init", "no-weld-ws"])?
+        let add_weld_err = run_wsu_err(ws, ["add", real_weld_remote])?
+        let _ = run_wsu_ok(ws, ["add", plain_remote])?
+
+        // Assert: init and Weld-repo add fail cleanly without creating no-weld-ws; plain repo succeeds.
+        assert init_err.contains("weld binary not found on PATH")
+        assert !std.sys.Fs.exists(std.path.join(base, "no-weld-ws"))?
+        assert add_weld_err.contains("weld binary not found on PATH")
+        assert std.sys.Fs.exists(std.path.join(ws, "plain-notes"))?
+        assert !std.sys.Fs.read_text(std.path.join(ws, "WELD"))?.contains("real_lib")
+    }
+}
+
+test "worktree new and add fail cleanly and roll back when weld binary is missing on PATH" {
+    provide { std.sys.Host } {
+        // Arrange: primary workspace with a Weld repo and a plain repo, plus a sparse worktree with only the plain repo.
+        let tmp = std.r#test.TempDir.with_prefix("wsu-wt-no-weld-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let spy = setup_weld_spy(base)?
+        let ws = make_multi_repo_workspace(base, spy)?
+        let _ = run_wsu_with_env(test_exec_weld(ws, spy), ["worktree", "new", "sparse-wt", "--repos", "notes"])?
+        let sparse_wt = std.path.join(base, "sparse-wt")
+
+        // Act: attempt worktree new (including Weld repos) and worktree add (Weld repo) without weld on PATH.
+        let new_err = run_wsu_err(ws, ["worktree", "new", "blocked-wt"])?
+        let add_err = run_wsu_err(sparse_wt, ["worktree", "add", "r1"])?
+
+        // Assert: both fail with clear error and leave zero partial worktree directories or git worktree registrations.
+        assert new_err.contains("weld binary not found on PATH")
+        assert !std.sys.Fs.exists(std.path.join(base, "blocked-wt"))?
+        assert !run_git(std.path.join(ws, "r1"), ["worktree", "list", "--porcelain"])?.contains("blocked-wt")
+        assert add_err.contains("weld binary not found on PATH")
+        assert !std.sys.Fs.exists(std.path.join(sparse_wt, "r1"))?
+        assert !run_git(std.path.join(ws, "r1"), ["worktree", "list", "--porcelain"])?.contains("sparse-wt")
+    }
+}
+
+test "init and add wire Weld repos and leave plain repos untouched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wsu-weld-ws-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let spy = setup_weld_spy(base)?
+
+        let al_remote = make_bare_repo(
+            base,
+            "aadhyaa-learning",
+            [("WELD", "repo(name = \"aadhyaa_learning\")\n")],
+        )?
         let rb_remote = make_bare_repo(
             base,
             "rules-blood",
-            [
-                (".buckconfig", """
-                [cells]
-                rules_blood = .
-                toolchains = tests/toolchains
-                prelude = prelude
-                none = none
-
-                [external_cells]
-                prelude = bundled
-
-                """)
-                ("tests/toolchains/BUCK", """
-                load(":toolchain.bzl", "blood_toolchain_download")
-
-                blood_toolchain_download(name = "blood")
-                """)
-                ("BUCK", "export_file(name = \"README.md\")\n")
-                ("README.md", "# rules-blood\n")
-            ],
+            [("WELD", "repo(name = \"rules_blood\")\n"), ("README.md", "# rules-blood\n")],
         )?
         let rr_remote = make_bare_repo(
             base,
             "rules-rolldown",
-            [
-                (".buckconfig", """
-                [cells]
-                root = .
-
-                [cell_aliases]
-                rules_rolldown = root
-
-                [project]
-                ignore = .git, crates/target
-
-                """)
-                ("BUCK", "")
-            ],
-        )?
-        let al_remote = make_bare_repo(
-            base,
-            "aadhyaa-learning",
-            [
-                (".buckconfig", """
-                [cells]
-                aadhyaa_learning = .
-                toolchains = toolchains
-                rules_blood = rules_blood
-                prelude = prelude
-                none = none
-
-                [external_cells]
-                rules_blood = git
-                prelude = bundled
-
-                [external_cell_rules_blood]
-                git_origin = https://github.com/example/rules-blood.git
-                commit_hash = deadbeef
-
-                """)
-                ("toolchains/BUCK", """
-                load("@rules_blood//buck2:toolchain.bzl", "blood_toolchain_download")
-
-                blood_toolchain_download(name = "blood", version = "0.0.21")
-                """)
-                ("BUCK", "")
-            ],
+            [("WELD", "repo(name = \"rules_rolldown\")\n")],
         )?
         let notes_remote = make_bare_repo(
             base,
@@ -370,126 +441,81 @@ test "init and add wire Buck2 repos external_cells toolchains and plain repos" {
             [("README.md", "# plain-notes\n")],
         )?
 
-        let _ = run_wsu_ok(base, ["init", "my-ws"])?
+        let _ = run_wsu_with_env(test_exec_weld(base, spy), ["init", "my-ws"])?
         let ws = std.path.join(base, "my-ws")
+        let ws_env = test_exec_weld(ws, spy)
 
-        // Add aadhyaa-learning first: imports rules_blood external pin + blood toolchain.
-        let _ = run_wsu_ok(ws, ["add", al_remote])?
-        let cfg1 = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
-        assert cfg1.contains("aadhyaa_learning = aadhyaa-learning\n")
-        assert cfg1.contains("# wsu:external:rules_blood\nrules_blood = git\n")
-        assert cfg1.contains("target:aadhyaa_learning//...->prelude//platforms:default")
-        assert cfg1.contains("ignore = .git, aadhyaa-learning/.git\n")
+        let _ = run_wsu_with_env(ws_env, ["add", al_remote])?
+        let _ = run_wsu_with_env(ws_env, ["add", rb_remote])?
+        let _ = run_wsu_with_env(ws_env, ["add", rr_remote])?
+        let _ = run_wsu_with_env(ws_env, ["add", notes_remote])?
+
+        let cfg = std.sys.Fs.read_text(std.path.join(ws, "WELD"))?
         assert std.sys.Fs.stat(std.path.join(ws, "aadhyaa-learning/.git"))?.kind == std.sys.FileKind.Dir
         assert !std.sys.Fs.exists(std.path.join(ws, ".git"))?
-
-        // Add rules-blood locally: promotes rules_blood to local and warns on conflicting blood toolchain.
-        let rb_cap = run_wsu_capture(ws, ["add", rb_remote])?
-        assert rb_cap.stderr.contains("blood")
-        let cfg2 = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
-        assert cfg2.contains("# wsu:local:rules_blood\nrules_blood = rules-blood\n")
-        assert !cfg2.contains("rules_blood = git")
-
-        // Add rules-rolldown and non-Buck2 plain-notes.
-        let _ = run_wsu_ok(ws, ["add", rr_remote])?
-        let _ = run_wsu_ok(ws, ["add", notes_remote])?
-        let cfg3 = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
-        assert cfg3.contains("rules_rolldown = rules-rolldown\n")
-        assert cfg3.contains("rules-rolldown/crates/target")
-        assert !cfg3.contains("plain_notes")
-        golden.assert_golden("golden", "buckconfig_wired.golden", cfg3)
-
-        let tc = std.sys.Fs.read_text(std.path.join(ws, "toolchains/BUCK"))?
-        assert tc.contains("# wsu:start\n")
-        assert tc.contains("load(\"@rules_blood//buck2:toolchain.bzl\", \"blood_toolchain_download\")")
-        assert tc.contains("load(\"@rules_blood//tests/toolchains:toolchain.bzl\", \"blood_toolchain_download\")")
+        assert !cfg.contains("plain_notes")
+        golden.assert_golden("golden", "workspace_wired.golden", cfg)
 
         let st = run_wsu_ok(ws, [])?
         assert !st.contains("my-ws")
-        assert st.contains("[buck2:aadhyaa_learning]")
-        assert st.contains("[buck2:rules_blood]")
-        assert st.contains("[buck2:rules_rolldown]")
+        assert st.contains("[weld:aadhyaa_learning]")
+        assert st.contains("[weld:rules_blood]")
+        assert st.contains("[weld:rules_rolldown]")
         assert st.contains("plain-notes")
         assert !st.contains("A: ahead")
 
-        // Removing rules-blood restores external_cells pin because aadhyaa-learning remains.
         let _ = run_wsu_ok(ws, ["remove", "rules-blood"])?
-        let cfg4 = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
-        assert !cfg4.contains("rules_blood = rules-blood")
-        assert cfg4.contains("# wsu:external:rules_blood\nrules_blood = git\n")
-        assert !cfg4.contains("rules-blood/.git")
+        let after_remove = std.sys.Fs.read_text(std.path.join(ws, "WELD"))?
+        assert !after_remove.contains("rules_blood")
+        assert after_remove.contains("local_repo(name = \"aadhyaa_learning\", path = \"aadhyaa-learning\")\n")
+        assert after_remove.contains("local_repo(name = \"rules_rolldown\", path = \"rules-rolldown\")\n")
 
         // Deleting local directory without `wsu remove` flags missing override in status.
         std.sys.Fs.remove_tree(std.path.join(ws, "rules-rolldown"))?
         let missing_out = run_wsu_ok(ws, ["status"])?
         assert missing_out.contains("rules-rolldown")
-        assert missing_out.contains("missing  [buck2:rules_rolldown]")
+        assert missing_out.contains("missing  [weld:rules_rolldown]")
         let _ = run_wsu_ok(ws, ["remove", "rules-rolldown", "--force"])?
         assert !run_wsu_ok(ws, ["status"])?.contains("rules-rolldown")
     }
 }
 
-test "buck2 add remove fallback and missing dir cleanup" {
+test "weld add remove fallback and missing dir cleanup" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("wsu-buck2-e2e-")?
+        let tmp = std.r#test.TempDir.with_prefix("wsu-weld-e2e-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = tmp.path()
-
+        let spy = setup_weld_spy(base)?
         let remote_url = make_bare_repo(
             base,
             "shared-lib",
-            [
-                (".buckconfig", """
-                [repositories]
-                root = .
-                shared_lib = .
-
-                """)
-                (".buckroot", "")
-                ("BUCK", "")
-            ],
+            [("WELD", "repo(name = \"shared_lib\")\n"), ("BUILD", "")],
         )?
 
-        let _ = run_wsu_ok(base, ["init", "ws"])?
+        let _ = run_wsu_with_env(test_exec_weld(base, spy), ["init", "ws"])?
         let ws = std.path.join(base, "ws")
+        let ws_env = test_exec_weld(ws, spy)
         let initial_root = """
-        [repositories]
-        root = .
-        prelude = prelude
-        shared_lib = external/shared_lib
-
-        [external_cells]
-        shared_lib = git
-
-        [external_cell_shared_lib]
-        git_origin = https://github.com/testuser/shared-lib.git
-        commit_hash = deadbeef
-
-        [parser]
-        target_platform_detector_spec = target:root//...->prelude//platforms:default
-
-        [project]
-        ignore = .git
+        local_repo(name = "shared_lib", path = "vendor/shared_lib")
 
         """
-        std.sys.write_text(std.path.join(ws, ".buckconfig"), initial_root)?
+        std.sys.write_text(std.path.join(ws, "WELD"), initial_root)?
 
-        let _ = run_wsu_ok(ws, ["add", remote_url.clone()])?
-        let after_add = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
-        assert after_add.contains("shared_lib = shared-lib\n")
-        assert after_add.contains("# wsu:remote-cell:shared_lib = git\n")
+        let _ = run_wsu_with_env(ws_env, ["add", remote_url.clone()])?
+        let after_add = std.sys.Fs.read_text(std.path.join(ws, "WELD"))?
+        assert after_add.contains("# wsu:original:local_repo(name = \"shared_lib\", path = \"vendor/shared_lib\")\n")
+        assert after_add.contains("# wsu:local:shared_lib\nlocal_repo(name = \"shared_lib\", path = \"shared-lib\")\n")
         assert run_git(std.path.join(ws, "shared-lib"), ["status", "--porcelain"])?.trim().is_empty()
 
         let _ = run_wsu_ok(ws, ["remove", "shared-lib"])?
-        let after_remove = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
-        assert after_remove == initial_root
+        assert std.sys.Fs.read_text(std.path.join(ws, "WELD"))? == initial_root
         assert !std.sys.Fs.exists(std.path.join(ws, "shared-lib"))?
 
-        // Removing a repo whose local directory was deleted still cleans .buckconfig.
-        let _ = run_wsu_ok(ws, ["add", remote_url])?
+        // Removing a repo whose local directory was deleted still cleans WELD.
+        let _ = run_wsu_with_env(ws_env, ["add", remote_url])?
         std.sys.Fs.remove_tree(std.path.join(ws, "shared-lib"))?
         let _ = run_wsu_ok(ws, ["remove", "shared-lib"])?
-        assert std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))? == initial_root
+        assert std.sys.Fs.read_text(std.path.join(ws, "WELD"))? == initial_root
     }
 }
 
@@ -500,7 +526,8 @@ test "status reports synced ahead behind diverged dirty and detached states" {
         let base = tmp.path()
 
         let remote = make_bare_repo(base, "app", [("a.txt", "one\n")])?
-        let _ = run_wsu_ok(base, ["init", "ws"])?
+        let spy = setup_weld_spy(base)?
+        let _ = run_wsu_with_env(test_exec_weld(base, spy), ["init", "ws"])?
         let ws = std.path.join(base, "ws")
         let _ = run_wsu_ok(ws, ["add", remote])?
         let app = std.path.join(ws, "app")
@@ -541,35 +568,31 @@ test "status reports synced ahead behind diverged dirty and detached states" {
     }
 }
 
-test "rendered status table matches golden across synced, ahead, behind, dirty, and Buck2 repos" {
+test "rendered status table matches golden across synced, ahead, behind, dirty, and Weld repos" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("wsu-status-golden-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = tmp.path()
+        let spy = setup_weld_spy(base)?
 
         let alpha_remote = make_bare_repo(
             base,
             "alpha",
-            [
-                (".buckconfig", "[cells]\nalpha = .\n")
-                ("BUCK", "")
-            ],
+            [("WELD", "repo(name = \"alpha\")\n"), ("BUILD", "")],
         )?
         let beta_remote = make_bare_repo(
             base,
             "beta-service",
-            [
-                (".buckconfig", "[cells]\nbeta_service = .\n")
-                ("BUCK", "")
-            ],
+            [("WELD", "repo(name = \"beta_service\")\n"), ("BUILD", "")],
         )?
         let notes_remote = make_bare_repo(base, "notes", [("README.md", "# notes\n")])?
 
-        let _ = run_wsu_ok(base, ["init", "ws"])?
+        let _ = run_wsu_with_env(test_exec_weld(base, spy), ["init", "ws"])?
         let ws = std.path.join(base, "ws")
-        let _ = run_wsu_ok(ws, ["add", alpha_remote])?
-        let _ = run_wsu_ok(ws, ["add", beta_remote])?
-        let _ = run_wsu_ok(ws, ["add", notes_remote])?
+        let ws_env = test_exec_weld(ws, spy)
+        let _ = run_wsu_with_env(ws_env, ["add", alpha_remote])?
+        let _ = run_wsu_with_env(ws_env, ["add", beta_remote])?
+        let _ = run_wsu_with_env(ws_env, ["add", notes_remote])?
 
         // beta-service: ahead of origin with 1 untracked file.
         let beta = std.path.join(ws, "beta-service")
@@ -595,12 +618,13 @@ test "error cases for unknown repo non-repo dir outside workspace and occupied t
 
         assert run_wsu_err(base, ["status"])?.contains(".wsu.toml")
 
-        let _ = run_wsu_ok(base, ["init", "ws"])?
+        let spy = setup_weld_spy(base)?
+        let _ = run_wsu_with_env(test_exec_weld(base, spy), ["init", "ws"])?
         let ws = std.path.join(base, "ws")
 
         assert run_wsu_err(ws, ["remove", "ghost"])?.contains("is not a repository")
 
-        // A plain non-repo folder without a Buck2 override is refused and left intact.
+        // A plain non-repo folder without a Weld override is refused and left intact.
         let notes = std.path.join(ws, "notes")
         std.sys.Fs.create_dir(notes)?
         assert run_wsu_err(ws, ["remove", "notes"])?.contains("is not a repository")
@@ -617,20 +641,21 @@ test "commands work from a workspace subdirectory and from inside a member repo"
         let tmp = std.r#test.TempDir.with_prefix("wsu-subdir-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = tmp.path()
-        let remote = make_bare_repo(base, "letter-games", [(".buckconfig", "[cells]\nletter_games = .\n"), ("sub/a.txt", "ok\n")])?
-        let _ = run_wsu_ok(base, ["init", "ws"])?
+        let spy = setup_weld_spy(base)?
+        let remote = make_bare_repo(base, "letter-games", [("WELD", "repo(name = \"letter_games\")\n"), ("sub/a.txt", "ok\n")])?
+        let _ = run_wsu_with_env(test_exec_weld(base, spy), ["init", "ws"])?
         let ws = std.path.join(base, "ws")
         std.sys.Fs.create_dir(std.path.join(ws, "docs"))?
 
-        let _ = run_wsu_ok(std.path.join(ws, "docs"), ["add", remote])?
+        let _ = run_wsu_with_env(test_exec_weld(std.path.join(ws, "docs"), spy), ["add", remote])?
 
-        assert std.sys.Fs.exists(std.path.join(ws, "letter-games/.buckconfig"))?
-        assert std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?.contains("letter_games = letter-games\n")
+        assert std.sys.Fs.exists(std.path.join(ws, "letter-games/WELD"))?
+        assert std.sys.Fs.read_text(std.path.join(ws, "WELD"))?.contains("local_repo(name = \"letter_games\", path = \"letter-games\")\n")
 
         // Running status from inside a member repository still walks up to .wsu.toml.
         let status = run_wsu_ok(std.path.join(ws, "letter-games/sub"), ["status"])?
         assert status.contains("letter-games")
-        assert status.contains("[buck2:letter_games]")
+        assert status.contains("[weld:letter_games]")
     }
 }
 
@@ -639,15 +664,16 @@ test "remove clears an override whose repository directory is missing" {
         let tmp = std.r#test.TempDir.with_prefix("wsu-stale-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = tmp.path()
-        let _ = run_wsu_ok(base, ["init", "ws"])?
+        let spy = setup_weld_spy(base)?
+        let _ = run_wsu_with_env(test_exec_weld(base, spy), ["init", "ws"])?
         let ws = std.path.join(base, "ws")
-        let cfg = std.path.join(ws, ".buckconfig")
-        std.sys.write_text(cfg, "[cells]\nroot = .\n# wsu:local:gone\ngone = gone\n")?
-        assert run_wsu_ok(ws, ["status"])?.contains("missing  [buck2:gone]")
+        let cfg = std.path.join(ws, "WELD")
+        std.sys.write_text(cfg, "# Weld workspace overrides managed by wsu.\n# wsu:local:gone\nlocal_repo(name = \"gone\", path = \"gone\")\n")?
+        assert run_wsu_ok(ws, ["status"])?.contains("missing  [weld:gone]")
 
         let _ = run_wsu_ok(ws, ["remove", "gone"])?
 
-        assert std.sys.Fs.read_text(cfg)? == "[cells]\nroot = .\n"
+        assert std.sys.Fs.read_text(cfg)? == "# Weld workspace overrides managed by wsu.\n"
     }
 }
 
@@ -656,8 +682,9 @@ test "status discovers manually cloned repositories and remove deletes them" {
         let tmp = std.r#test.TempDir.with_prefix("wsu-manual-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = tmp.path()
+        let spy = setup_weld_spy(base)?
         let remote = make_bare_repo(base, "plain-lib", [("README.md", "# plain-lib\n")])?
-        let _ = run_wsu_ok(base, ["init", "ws"])?
+        let _ = run_wsu_with_env(test_exec_weld(base, spy), ["init", "ws"])?
         let ws = std.path.join(base, "ws")
         let _ = run_git(ws, ["clone", "--", remote, "plain-lib"])?
 
@@ -670,14 +697,15 @@ test "status discovers manually cloned repositories and remove deletes them" {
     }
 }
 
-/// Creates workspace `<base>/ws` with the clean, pushed Buck2 repository `lib`, and returns the workspace path.
+/// Creates workspace `<base>/ws` with the clean, pushed Weld repository `lib`, and returns the workspace path.
 priv fn make_workspace_with_lib(
     base: str,
 ) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, cli.Usage, wsu.error.WsuError } {
-    let remote = make_bare_repo(base, "lib", [("BUCK", "export_file(name = \"lib\", src = \"BUCK\")\n")])?
-    let _ = run_wsu_ok(base, ["init", "ws"])?
+    let spy = setup_weld_spy(base)?
+    let remote = make_bare_repo(base, "lib", [("WELD", "repo(name = \"lib\")\n"), ("BUILD", "")])?
+    let _ = run_wsu_with_env(test_exec_weld(base, spy), ["init", "ws"])?
     let ws = std.path.join(base, "ws")
-    let _ = run_wsu_ok(ws, ["add", remote])?
+    let _ = run_wsu_with_env(test_exec_weld(ws, spy), ["add", remote])?
     ws
 }
 
@@ -687,22 +715,22 @@ test "remove refuses uncommitted changes and leaves the workspace unchanged" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let ws = make_workspace_with_lib(tmp.path())?
         let lib = std.path.join(ws, "lib")
-        let manifest = std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?
+        let manifest = std.sys.Fs.read_text(std.path.join(ws, "WELD"))?
 
         std.sys.write_text(std.path.join(lib, "new.txt"), "new\n")?
         let untracked = run_wsu_err(ws, ["remove", "lib"])?
         let _ = run_git(lib, ["add", "new.txt"])?
         let staged = run_wsu_err(ws, ["remove", "lib"])?
         let _ = run_git(lib, ["reset", "--hard"])?
-        std.sys.write_text(std.path.join(lib, "BUCK"), "changed\n")?
+        std.sys.write_text(std.path.join(lib, "BUILD"), "changed\n")?
         let unstaged = run_wsu_err(ws, ["remove", "lib"])?
 
         assert untracked.contains("'lib' has 1 uncommitted file. ")
         assert untracked.contains("wsu remove --force lib")
         assert staged.contains("1 uncommitted file")
         assert unstaged.contains("1 uncommitted file")
-        assert std.sys.Fs.read_text(std.path.join(lib, "BUCK"))? == "changed\n"
-        assert std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))? == manifest
+        assert std.sys.Fs.read_text(std.path.join(lib, "BUILD"))? == "changed\n"
+        assert std.sys.Fs.read_text(std.path.join(ws, "WELD"))? == manifest
     }
 }
 
@@ -712,7 +740,7 @@ test "remove refuses unpushed commits on any branch and stashes" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let ws = make_workspace_with_lib(tmp.path())?
         let lib = std.path.join(ws, "lib")
-        std.sys.write_text(std.path.join(lib, "BUCK"), "stashed\n")?
+        std.sys.write_text(std.path.join(lib, "BUILD"), "stashed\n")?
         let _ = run_git(lib, ["stash"])?
         let _ = run_git(lib, ["checkout", "-b", "feature"])?
         let _ = run_git(lib, ["commit", "--allow-empty", "-m", "Local work"])?
@@ -737,7 +765,7 @@ test "remove with force discards uncommitted and unpushed work" {
         let _ = run_wsu_ok(ws, ["remove", "--force", "lib"])?
 
         assert !std.sys.Fs.exists(lib)?
-        assert !std.sys.Fs.read_text(std.path.join(ws, ".buckconfig"))?.contains("lib = ")
+        assert !std.sys.Fs.read_text(std.path.join(ws, "WELD"))?.contains("name = \"lib\"")
     }
 }
 
@@ -860,7 +888,8 @@ test "remove allows clean gitbutler/workspace and refuses unpushed virtual branc
 
         // Re-add lib and test protection for unpushed virtual branches.
         let remote = std.path.join(base, "_remotes/lib.git")
-        let _ = run_wsu_ok(ws, ["add", remote])?
+        let spy = setup_weld_spy(base)?
+        let _ = run_wsu_with_env(test_exec_weld(ws, spy), ["add", remote])?
         let _ = run_git(lib, ["branch", "gitbutler/target"])?
         let _ = run_git(lib, ["checkout", "-b", "gitbutler/workspace"])?
         let _ = run_git(lib, ["commit", "--allow-empty", "-m", "GitButler Workspace Commit"])?
@@ -940,16 +969,17 @@ test "init --but writes vcs=but in .wsu.toml clones with files ref format and ru
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = tmp.path()
         let fake = setup_fake_but(base)?
+        let spy = setup_weld_spy(base)?
         let git_spy = setup_git_spy(base)?
-        let remote = make_bare_repo(base, "lib", [("BUCK", "")])?
+        let remote = make_bare_repo(base, "lib", [("WELD", "repo(name = \"lib\")\n"), ("BUILD", "")])?
 
-        let _ = run_wsu_with_env(test_exec_but(base, fake, []), ["init", "ws", "--but"])?
+        let _ = run_wsu_with_env(with_weld_spy(test_exec_but(base, fake, []), spy), ["init", "ws", "--but"])?
         let ws = std.path.join(base, "ws")
         assert read_log_or_empty(fake.log_file)?.is_empty()
         assert std.sys.Fs.read_text(std.path.join(ws, ".wsu.toml"))? == "vcs = \"but\"\n"
         assert !std.sys.Fs.exists(std.path.join(ws, ".git"))?
 
-        let add_env = with_git_spy(test_exec_but(ws, fake, []), git_spy)
+        let add_env = with_weld_spy(with_git_spy(test_exec_but(ws, fake, []), git_spy), spy)
         let _ = run_wsu_with_env(add_env, ["add", remote.clone()])?
         let git_log = read_log_or_empty(git_spy.log_file)?
         assert git_log.contains("-c init.defaultRefFormat=files clone -- $remote lib\n")
@@ -965,14 +995,15 @@ test "plain init without --but clones without files ref override and does not in
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = tmp.path()
         let fake = setup_fake_but(base)?
+        let spy = setup_weld_spy(base)?
         let git_spy = setup_git_spy(base)?
-        let remote = make_bare_repo(base, "lib", [("BUCK", "")])?
+        let remote = make_bare_repo(base, "lib", [("WELD", "repo(name = \"lib\")\n"), ("BUILD", "")])?
 
-        let _ = run_wsu_with_env(test_exec_but(base, fake, []), ["init", "ws"])?
+        let _ = run_wsu_with_env(with_weld_spy(test_exec_but(base, fake, []), spy), ["init", "ws"])?
         let ws = std.path.join(base, "ws")
         assert std.sys.Fs.read_text(std.path.join(ws, ".wsu.toml"))? == "vcs = \"git\"\n"
 
-        let add_env = with_git_spy(test_exec_but(ws, fake, []), git_spy)
+        let add_env = with_weld_spy(with_git_spy(test_exec_but(ws, fake, []), git_spy), spy)
         let _ = run_wsu_with_env(add_env, ["add", remote.clone()])?
         let git_log = read_log_or_empty(git_spy.log_file)?
         assert git_log.contains("clone -- $remote lib\n")
@@ -987,18 +1018,22 @@ test "add in --but workspace surfaces clear error when but is missing or fails" 
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = tmp.path()
         let fake = setup_fake_but(base)?
-        let remote = make_bare_repo(base, "lib", [("BUCK", "")])?
+        let spy = setup_weld_spy(base)?
+        let remote = make_bare_repo(base, "lib", [("WELD", "repo(name = \"lib\")\n"), ("BUILD", "")])?
 
-        let _ = run_wsu_ok(base, ["init", "ws-missing", "--but"])?
-        let missing_err = run_wsu_err(std.path.join(base, "ws-missing"), ["add", remote.clone()])?
+        let _ = run_wsu_with_env(test_exec_weld(base, spy), ["init", "ws-missing", "--but"])?
+        let missing_err = run_wsu_err_with_env(test_exec_weld(std.path.join(base, "ws-missing"), spy), ["add", remote.clone()])?
         assert missing_err.contains("GitButler")
         assert missing_err.contains("PATH")
 
-        let _ = run_wsu_ok(base, ["init", "ws-fail", "--but"])?
-        let fail_env = test_exec_but(
-            std.path.join(base, "ws-fail"),
-            fake,
-            [wsu.process.EnvVar { key: "FAKE_BUT_SETUP_FAIL", value: "1" }],
+        let _ = run_wsu_with_env(test_exec_weld(base, spy), ["init", "ws-fail", "--but"])?
+        let fail_env = with_weld_spy(
+            test_exec_but(
+                std.path.join(base, "ws-fail"),
+                fake,
+                [wsu.process.EnvVar { key: "FAKE_BUT_SETUP_FAIL", value: "1" }],
+            ),
+            spy,
         )
         let fail_err = run_wsu_err_with_env(fail_env, ["add", remote])?
         assert fail_err.contains("GitButler")
@@ -1006,106 +1041,46 @@ test "add in --but workspace surfaces clear error when but is missing or fails" 
     }
 }
 
-/// Paths for a stub `buck2` script that records working directory and arguments for daemon-stop verification.
-priv struct Buck2Spy {
-    wrapper: str
-    log_file: str
-}
-
-/// Installs an executable fake `buck2` script that logs `<cwd>|<args>` and exits 0.
-priv fn setup_buck2_spy(base: str) -> Buck2Spy needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, wsu.error.WsuError } {
-    let root = std.path.join(base, "_buck2spy")
-    std.sys.Fs.make_dir_all(root)?
-    let log_file = std.path.join(root, "buck2.log")
-    let wrapper = std.path.join(root, "buck2")
-    std.sys.write_text(
-        wrapper,
-        r#"#!/usr/bin/env sh
-set -u
-printf '%s|%s\n' "$(pwd)" "$*" >> "${BUCK2_SPY_LOG}"
-exit 0
-"#,
-    )?
-    let _ = wsu.process.run(wsu.process.ExecEnv { cwd: "" }, "chmod", ["+x", wrapper.clone()])?
-    Buck2Spy {
-        wrapper: move wrapper
-        log_file: move log_file
-    }
-}
-
-priv fn with_buck2_spy(env: wsu.process.ExecEnv, spy: Buck2Spy) -> wsu.process.ExecEnv {
-    let out = env.clone()
-    out.bin_overrides.push(wsu.process.EnvVar { key: "buck2", value: spy.wrapper.clone() })
-    out.extra_env.push(wsu.process.EnvVar { key: "BUCK2_SPY_LOG", value: spy.log_file.clone() })
-    out
-}
-
-/// Seeds a two-repo primary Buck2 workspace (`r1` depending on `r2`, plus plain `notes`) at `<base>/primary`.
+/// Seeds a two-repo primary Weld workspace (`r1` and `r2`, plus plain `notes`) at `<base>/primary`.
 priv fn make_multi_repo_workspace(
     base: str,
+    spy: WeldSpy,
 ) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, cli.Usage, wsu.error.WsuError } {
     let r1_remote = make_bare_repo(
         base,
         "r1",
-        [
-            (".buckconfig", """
-            [cells]
-            r1 = .
-            r2 = r2
-            prelude = prelude
-            none = none
-
-            [external_cells]
-            r2 = git
-            prelude = bundled
-
-            [external_cell_r2]
-            git_origin = https://github.com/example/r2.git
-            commit_hash = deadbeef
-
-            """)
-            ("BUCK", "export_file(name = \"README.md\")\n")
-            ("README.md", "# r1\n")
-        ],
+        [("WELD", "repo(name = \"r1\")\n"), ("BUILD", ""), ("README.md", "# r1\n")],
     )?
     let r2_remote = make_bare_repo(
         base,
         "r2",
-        [
-            (".buckconfig", """
-            [cells]
-            r2 = .
-            prelude = prelude
-            none = none
-
-            """)
-            ("BUCK", "export_file(name = \"README.md\")\n")
-            ("README.md", "# r2\n")
-        ],
+        [("WELD", "repo(name = \"r2\")\n"), ("BUILD", ""), ("README.md", "# r2\n")],
     )?
     let notes_remote = make_bare_repo(base, "notes", [("README.md", "# notes\n")])?
 
-    let _ = run_wsu_ok(base, ["init", "primary"])?
+    let _ = run_wsu_with_env(test_exec_weld(base, spy), ["init", "primary"])?
     let ws = std.path.join(base, "primary")
-    let _ = run_wsu_ok(ws, ["add", r1_remote])?
-    let _ = run_wsu_ok(ws, ["add", r2_remote])?
-    let _ = run_wsu_ok(ws, ["add", notes_remote])?
+    let ws_env = test_exec_weld(ws, spy)
+    let _ = run_wsu_with_env(ws_env, ["add", r1_remote])?
+    let _ = run_wsu_with_env(ws_env, ["add", r2_remote])?
+    let _ = run_wsu_with_env(ws_env, ["add", notes_remote])?
     ws
 }
 
-test "worktree new creates sibling detached worktree with Buck2 wiring and status support" {
+test "worktree new creates sibling detached worktree with Weld wiring and status support" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("wsu-wt-default-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = std.sys.Fs.resolve(tmp.path())?
-        let ws = make_multi_repo_workspace(base)?
+        let spy = setup_weld_spy(base)?
+        let ws = make_multi_repo_workspace(base, spy)?
 
         // Works from inside a member repository subdirectory too.
-        let _ = run_wsu_ok(std.path.join(ws, "r1"), ["worktree", "new", "feat-a"])?
+        let _ = run_wsu_with_env(test_exec_weld(std.path.join(ws, "r1"), spy), ["worktree", "new", "feat-a"])?
 
         let wt = std.path.join(base, "feat-a")
-        assert std.sys.Fs.exists(std.path.join(wt, ".buckroot"))?
-        assert std.sys.Fs.exists(std.path.join(wt, "toolchains/BUCK"))?
+        assert std.sys.Fs.exists(std.path.join(wt, "WELD"))?
+        assert !std.sys.Fs.exists(std.path.join(wt, "toolchains"))?
 
         // Worktree `.wsu.toml` preserves vcs and records parent + name; primary records `[worktrees]`.
         let wt_cfg = wsu.workspace.read_config(wt)?
@@ -1125,19 +1100,18 @@ test "worktree new creates sibling detached worktree with Buck2 wiring and statu
             == run_git(std.path.join(ws, "r1"), ["rev-parse", "origin/main"])?.trim()
         assert wsu.process.try_run(test_exec(std.path.join(wt, "r1")), "git", ["symbolic-ref", "--quiet", "HEAD"]) is .None
 
-        // Buck2 config wires r1 and r2 locally while ignoring plain repo `notes`.
-        let wt_buck = std.sys.Fs.read_text(std.path.join(wt, ".buckconfig"))?
-        assert wt_buck.contains("r1 = r1\n")
-        assert wt_buck.contains("r2 = r2\n")
-        assert !wt_buck.contains("r2 = git")
-        assert !wt_buck.contains("notes = ")
+        // WELD wires r1 and r2 locally while ignoring plain repo `notes`.
+        let wt_manifest = std.sys.Fs.read_text(std.path.join(wt, "WELD"))?
+        assert wt_manifest.contains("# wsu:local:r1\nlocal_repo(name = \"r1\", path = \"r1\")\n")
+        assert wt_manifest.contains("# wsu:local:r2\nlocal_repo(name = \"r2\", path = \"r2\")\n")
+        assert !wt_manifest.contains("name = \"notes\"")
 
         // `wsu status` works inside the worktree workspace.
         let status = run_wsu_ok(wt, ["status"])?
         assert status.contains("r1")
-        assert status.contains("[buck2:r1]")
+        assert status.contains("[weld:r1]")
         assert status.contains("r2")
-        assert status.contains("[buck2:r2]")
+        assert status.contains("[weld:r2]")
         assert status.contains("notes")
         assert status.contains("*HEAD(")
 
@@ -1147,15 +1121,36 @@ test "worktree new creates sibling detached worktree with Buck2 wiring and statu
     }
 }
 
+test "worktree new errors and rolls back when weld binary is missing on PATH" {
+    provide { std.sys.Host } {
+        // Arrange: primary workspace containing a Weld repo, then invoke worktree new without weld.
+        let tmp = std.r#test.TempDir.with_prefix("wsu-wt-no-weld-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let spy = setup_weld_spy(base)?
+        let ws = make_multi_repo_workspace(base, spy)?
+
+        // Act: attempt to create a worktree without weld on PATH.
+        let err = run_wsu_err(ws, ["worktree", "new", "no-weld-wt", "--repos", "r1"])?
+
+        // Assert: clear error returned and partial worktree directory rolled back.
+        assert err.contains("weld binary not found on PATH")
+        assert !std.sys.Fs.exists(std.path.join(base, "no-weld-wt"))?
+        assert wsu.workspace.read_config(ws)?.worktrees.is_empty()
+    }
+}
+
 test "worktree new supports --path creating parent dirs and fails when target or name exists" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("wsu-wt-path-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = std.sys.Fs.resolve(tmp.path())?
-        let ws = make_multi_repo_workspace(base)?
+        let spy = setup_weld_spy(base)?
+        let ws = make_multi_repo_workspace(base, spy)?
+        let ws_env = test_exec_weld(ws, spy)
 
         let custom = std.path.join(base, "deep/nested/custom-wt")
-        let _ = run_wsu_ok(ws, ["worktree", "new", "custom", "--path", custom.clone()])?
+        let _ = run_wsu_with_env(ws_env, ["worktree", "new", "custom", "--path", custom.clone()])?
         assert std.sys.Fs.exists(std.path.join(custom, ".wsu.toml"))?
         assert std.sys.Fs.exists(std.path.join(custom, "r1/.git"))?
 
@@ -1163,12 +1158,12 @@ test "worktree new supports --path creating parent dirs and fails when target or
         assert primary_cfg.worktrees == [wsu.workspace.WorktreeEntry { name: "custom", path: custom.clone() }]
 
         // Duplicate worktree name is refused.
-        assert run_wsu_err(ws, ["worktree", "new", "custom", "--path", std.path.join(base, "other")])?.contains("already exists")
+        assert run_wsu_err_with_env(ws_env, ["worktree", "new", "custom", "--path", std.path.join(base, "other")])?.contains("already exists")
 
         // Pre-existing target directory is refused.
         let occupied = std.path.join(base, "occupied")
         std.sys.Fs.create_dir(occupied)?
-        assert run_wsu_err(ws, ["worktree", "new", "other", "--path", occupied])?.contains("already exists")
+        assert run_wsu_err_with_env(ws_env, ["worktree", "new", "other", "--path", occupied])?.contains("already exists")
     }
 }
 
@@ -1177,38 +1172,37 @@ test "worktree new --repos creates sparse worktree and worktree add attaches rem
         let tmp = std.r#test.TempDir.with_prefix("wsu-wt-sparse-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = std.sys.Fs.resolve(tmp.path())?
-        let ws = make_multi_repo_workspace(base)?
+        let spy = setup_weld_spy(base)?
+        let ws = make_multi_repo_workspace(base, spy)?
+        let ws_env = test_exec_weld(ws, spy)
 
         // Unknown repo in `--repos` fails cleanly before creating the directory.
-        let bad_err = run_wsu_err(ws, ["worktree", "new", "sparse", "--repos", "r1,does-not-exist"])?
+        let bad_err = run_wsu_err_with_env(ws_env, ["worktree", "new", "sparse", "--repos", "r1,does-not-exist"])?
         assert bad_err.contains("does-not-exist")
         assert !std.sys.Fs.exists(std.path.join(base, "sparse"))?
 
         // Create sparse worktree with only `r1`.
-        let _ = run_wsu_ok(ws, ["worktree", "new", "sparse", "--repos", "r1"])?
+        let _ = run_wsu_with_env(ws_env, ["worktree", "new", "sparse", "--repos", "r1"])?
         let wt = std.path.join(base, "sparse")
         assert std.sys.Fs.exists(std.path.join(wt, "r1/.git"))?
         assert !std.sys.Fs.exists(std.path.join(wt, "r2"))?
         assert !std.sys.Fs.exists(std.path.join(wt, "notes"))?
 
-        // `r2` remains an imported external pin (not a local override) until attached via `worktree add`.
-        let cfg1 = std.sys.Fs.read_text(std.path.join(wt, ".buckconfig"))?
-        assert cfg1.contains("# wsu:local:r1\nr1 = r1\n")
+        let cfg1 = std.sys.Fs.read_text(std.path.join(wt, "WELD"))?
+        assert cfg1.contains("# wsu:local:r1\nlocal_repo(name = \"r1\", path = \"r1\")\n")
         assert !cfg1.contains("# wsu:local:r2")
-        assert cfg1.contains("# wsu:external:r2\nr2 = git\n")
 
         // `worktree add` refuses primary workspace, unknown repo, and already-attached repo.
         assert run_wsu_err(ws, ["worktree", "add", "r2"])?.contains("worktree workspace")
         assert run_wsu_err(wt, ["worktree", "add", "ghost"])?.contains("not found in primary workspace")
         assert run_wsu_err(wt, ["worktree", "add", "r1"])?.contains("already attached")
 
-        // Attach `r2` on demand and confirm Buck2 promotes `r2` to a local cell.
-        let _ = run_wsu_ok(wt, ["worktree", "add", "r2"])?
+        // Attach `r2` on demand and confirm WELD records it.
+        let _ = run_wsu_with_env(test_exec_weld(wt, spy), ["worktree", "add", "r2"])?
         assert std.sys.Fs.stat(std.path.join(wt, "r2/.git"))?.kind == std.sys.FileKind.File
-        let cfg2 = std.sys.Fs.read_text(std.path.join(wt, ".buckconfig"))?
-        assert cfg2.contains("# wsu:local:r1\nr1 = r1\n")
-        assert cfg2.contains("# wsu:local:r2\nr2 = r2\n")
-        assert !cfg2.contains("r2 = git")
+        let cfg2 = std.sys.Fs.read_text(std.path.join(wt, "WELD"))?
+        assert cfg2.contains("# wsu:local:r1\nlocal_repo(name = \"r1\", path = \"r1\")\n")
+        assert cfg2.contains("# wsu:local:r2\nlocal_repo(name = \"r2\", path = \"r2\")\n")
     }
 }
 
@@ -1217,12 +1211,14 @@ test "worktree list shows active worktrees from primary or worktree and flags mi
         let tmp = std.r#test.TempDir.with_prefix("wsu-wt-list-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = std.sys.Fs.resolve(tmp.path())?
-        let ws = make_multi_repo_workspace(base)?
+        let spy = setup_weld_spy(base)?
+        let ws = make_multi_repo_workspace(base, spy)?
+        let ws_env = test_exec_weld(ws, spy)
 
         assert run_wsu_ok(ws, ["worktree", "list"])?.is_empty()
 
-        let _ = run_wsu_ok(ws, ["worktree", "new", "wt-full"])?
-        let _ = run_wsu_ok(ws, ["worktree", "new", "wt-sparse", "--repos", "r1"])?
+        let _ = run_wsu_with_env(ws_env, ["worktree", "new", "wt-full"])?
+        let _ = run_wsu_with_env(ws_env, ["worktree", "new", "wt-sparse", "--repos", "r1"])?
         let wt_full = std.path.join(base, "wt-full")
         let wt_sparse = std.path.join(base, "wt-sparse")
 
@@ -1266,36 +1262,36 @@ test "worktree list shows active worktrees from primary or worktree and flags mi
     }
 }
 
-test "worktree remove enforces CWD and unsaved work guards stops buck2 and cleans up git worktrees" {
+test "worktree remove enforces CWD and unsaved work guards and cleans up git worktrees" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("wsu-wt-remove-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = std.sys.Fs.resolve(tmp.path())?
-        let ws = make_multi_repo_workspace(base)?
-        let buck2_spy = setup_buck2_spy(base)?
+        let spy = setup_weld_spy(base)?
+        let ws = make_multi_repo_workspace(base, spy)?
+        let ws_env = test_exec_weld(ws, spy)
 
         // Create unpushed WIP in primary workspace to verify it does NOT falsely block removing a clean worktree.
         let _ = run_git(std.path.join(ws, "r1"), ["checkout", "-b", "primary-wip"])?
         let _ = run_git(std.path.join(ws, "r1"), ["commit", "--allow-empty", "-m", "Primary WIP"])?
 
-        let _ = run_wsu_ok(ws, ["worktree", "new", "clean-wt", "--repos", "r1,r2"])?
+        let _ = run_wsu_with_env(ws_env, ["worktree", "new", "clean-wt", "--repos", "r1,r2"])?
         let clean_wt = std.path.join(base, "clean-wt")
 
         // Refuses removal while CWD is inside the worktree (even with --force).
         assert run_wsu_err(clean_wt, ["worktree", "remove", "clean-wt"])?.contains("current directory is inside")
         assert run_wsu_err(std.path.join(clean_wt, "r1"), ["worktree", "remove", "--force", "clean-wt"])?.contains("current directory is inside")
 
-        // Removing the clean worktree succeeds despite primary WIP and runs `buck2 kill` inside the worktree dir.
-        let _ = run_wsu_with_env(with_buck2_spy(test_exec(ws), buck2_spy), ["worktree", "remove", "clean-wt"])?
+        // Removing the clean worktree succeeds despite primary WIP.
+        let _ = run_wsu_ok(ws, ["worktree", "remove", "clean-wt"])?
         assert !std.sys.Fs.exists(clean_wt)?
-        assert read_log_or_empty(buck2_spy.log_file)?.contains("$clean_wt|kill\n")
         assert !run_git(std.path.join(ws, "r1"), ["worktree", "list", "--porcelain"])?.contains("clean-wt")
         assert !run_git(std.path.join(ws, "r2"), ["worktree", "list", "--porcelain"])?.contains("clean-wt")
         // Primary workspace repo remains intact on `primary-wip`.
         assert run_git(std.path.join(ws, "r1"), ["symbolic-ref", "--short", "HEAD"])?.trim() == "primary-wip"
 
         // Dirty file, stash, and unpushed commits inside a worktree block removal until `--force`.
-        let _ = run_wsu_ok(ws, ["worktree", "new", "dirty-wt", "--repos", "r1,r2"])?
+        let _ = run_wsu_with_env(ws_env, ["worktree", "new", "dirty-wt", "--repos", "r1,r2"])?
         let dirty_wt = std.path.join(base, "dirty-wt")
         let dirty_r1 = std.path.join(dirty_wt, "r1")
         std.sys.write_text(std.path.join(dirty_r1, "README.md"), "stashed\n")?
@@ -1334,8 +1330,9 @@ test "worktree falls back to HEAD for local-only repos without origin/main" {
         let tmp = std.r#test.TempDir.with_prefix("wsu-wt-local-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = std.sys.Fs.resolve(tmp.path())?
+        let spy = setup_weld_spy(base)?
 
-        let _ = run_wsu_ok(base, ["init", "primary"])?
+        let _ = run_wsu_with_env(test_exec_weld(base, spy), ["init", "primary"])?
         let ws = std.path.join(base, "primary")
         let local_repo = std.path.join(ws, "offline")
         std.sys.Fs.create_dir(local_repo)?
@@ -1361,13 +1358,15 @@ test "worktree preserves vcs=but mode and enforces GitButler safety checks on re
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = std.sys.Fs.resolve(tmp.path())?
         let fake = setup_fake_but(base)?
-        let remote = make_bare_repo(base, "lib", [("BUCK", "export_file(name = \"BUCK\")\n")])?
+        let spy = setup_weld_spy(base)?
+        let remote = make_bare_repo(base, "lib", [("WELD", "repo(name = \"lib\")\n"), ("BUILD", "")])?
 
-        let _ = run_wsu_with_env(test_exec_but(base, fake, []), ["init", "primary", "--but"])?
+        let _ = run_wsu_with_env(with_weld_spy(test_exec_but(base, fake, []), spy), ["init", "primary", "--but"])?
         let ws = std.path.join(base, "primary")
-        let _ = run_wsu_with_env(test_exec_but(ws, fake, []), ["add", remote])?
+        let ws_env = with_weld_spy(test_exec_but(ws, fake, []), spy)
+        let _ = run_wsu_with_env(ws_env, ["add", remote])?
 
-        let _ = run_wsu_with_env(test_exec_but(ws, fake, []), ["worktree", "new", "but-wt"])?
+        let _ = run_wsu_with_env(ws_env, ["worktree", "new", "but-wt"])?
         let wt = std.path.join(base, "but-wt")
         assert wsu.workspace.read_config(wt)?.vcs == "but"
         assert wsu.gitbutler.is_workspace_enabled(wt)

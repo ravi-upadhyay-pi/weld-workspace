@@ -1,0 +1,298 @@
+namespace wsu.weld_tests
+
+test "add_override_to_content_without_prior_entry_restores_clean_starter" {
+    // Arrange: starter WELD with only the managed header comment.
+    let initial = wsu.weld.starter_manifest()
+
+    // Act: add and then remove a managed override.
+    let added = wsu.weld.add_override_to_content(initial, "rules_blood", "rules-blood")
+    let removed = wsu.weld.remove_override_from_content(added, "rules-blood")
+
+    // Assert: managed marker wraps local_repo(...) and removal restores starter verbatim.
+    assert added == """
+    # Weld workspace overrides managed by wsu.
+    # wsu:local:rules_blood
+    local_repo(name = "rules_blood", path = "rules-blood")
+
+    """
+    assert removed == initial
+}
+
+test "add_override_to_content_existing_entry_preserves_and_restores_original" {
+    // Arrange: WELD with a hand-written entry pointing elsewhere.
+    let initial = """
+    # Custom workspace overrides
+    local_repo(name = "my_lib", path = "vendor/my_lib")
+
+    """
+
+    // Act: promote the entry to a managed local override, then remove it.
+    let added = wsu.weld.add_override_to_content(initial, "my_lib", "my-lib")
+    let overrides = wsu.weld.parse_workspace_overrides(added)
+    let removed = wsu.weld.remove_override_from_content(added, "my-lib")
+
+    // Assert: original line is commented out, override is marked managed, and remove restores it verbatim.
+    assert added.contains("# wsu:original:local_repo(name = \"my_lib\", path = \"vendor/my_lib\")\n")
+    assert added.contains("# wsu:local:my_lib\nlocal_repo(name = \"my_lib\", path = \"my-lib\")\n")
+    assert overrides == [wsu.weld.WeldOverride { repo_name: "my_lib", path: "my-lib", managed: true }]
+    assert removed == initial
+}
+
+test "add_override_to_content_called_twice_is_idempotent" {
+    // Arrange: WELD with an existing hand-written entry.
+    let initial = """
+    local_repo(name = "my_lib", path = "vendor/my_lib")
+
+    """
+
+    // Act: apply the same override twice.
+    let once = wsu.weld.add_override_to_content(initial, "my_lib", "my-lib")
+    let twice = wsu.weld.add_override_to_content(once, "my_lib", "my-lib")
+
+    // Assert: both outputs are byte-identical.
+    assert once == twice
+}
+
+test "add_override_to_content_same_directory_entry_replaces_hand_written_line" {
+    // Arrange: WELD with an unnormalized entry pointing at the same directory.
+    let initial = """
+    local_repo(name = "my_lib", path = "./my-lib/")
+
+    """
+
+    // Act: wire the repo via wsu.
+    let added = wsu.weld.add_override_to_content(initial, "my_lib", "my-lib")
+
+    // Assert: wsu takes ownership without emitting a redundant original comment.
+    assert added == """
+    # wsu:local:my_lib
+    local_repo(name = "my_lib", path = "my-lib")
+
+    """
+}
+
+test "add_override_to_content_preserves_other_lines_and_trailing_blank_lines" {
+    // Arrange: WELD with comments and another local_repo entry.
+    let initial = """
+    # Local overrides
+    local_repo(name = "alpha", path = "alpha")
+
+    """
+
+    // Act: add a second override and then remove it.
+    let added = wsu.weld.add_override_to_content(initial, "beta", "beta-repo")
+    let removed = wsu.weld.remove_override_from_content(added, "beta-repo")
+
+    // Assert: override is inserted cleanly before trailing blank lines and removal restores initial.
+    assert added == """
+    # Local overrides
+    local_repo(name = "alpha", path = "alpha")
+    # wsu:local:beta
+    local_repo(name = "beta", path = "beta-repo")
+
+    """
+    assert removed == initial
+}
+
+test "remove_override_from_content_different_path_keeps_entry" {
+    // Arrange: WELD entry whose path does not match the requested repo name.
+    let content = """
+    local_repo(name = "my_lib", path = "vendor/my_lib")
+
+    """
+
+    // Act: attempt to remove by a different path.
+    let result = wsu.weld.remove_override_from_content(content, "my-lib")
+
+    // Assert: existing entry is left untouched.
+    assert result == content
+}
+
+test "remove_override_from_content_bare_original_marker_leaves_marker_without_panicking" {
+    // Arrange: malformed bare `# wsu:original:` line preceding a managed override.
+    let content = """
+    # wsu:original:
+    # wsu:local:my_lib
+    local_repo(name = "my_lib", path = "my-lib")
+
+    """
+
+    // Act: remove the managed override.
+    let removed = wsu.weld.remove_override_from_content(content, "my-lib")
+
+    // Assert: override is removed and the bare marker stays intact.
+    assert removed == """
+    # wsu:original:
+
+    """
+}
+
+test "parse_workspace_overrides_local_repo_calls_reads_managed_and_manual_entries" {
+    // Arrange: WELD mixing managed, manual, reordered, trailing-comma, and quoted entries.
+    let content = """
+    # Ignored header
+    # wsu:local:rules_blood
+    local_repo(name = "rules_blood", path = "rules-blood")
+    local_repo(path = "third-party/vendor", name = "vendor",) # trailing comment
+    local_repo(name = "alpha.lib", path = 'alpha,lib')
+    """
+
+    // Act: parse overrides.
+    let overrides = wsu.weld.parse_workspace_overrides(content)
+
+    // Assert: all three entries parse accurately with correct managed flags.
+    assert overrides == [
+        wsu.weld.WeldOverride { repo_name: "rules_blood", path: "rules-blood", managed: true }
+        wsu.weld.WeldOverride { repo_name: "vendor", path: "third-party/vendor", managed: false }
+        wsu.weld.WeldOverride { repo_name: "alpha.lib", path: "alpha,lib", managed: false }
+    ]
+}
+
+test "parse_repo_inspect_name_json_reads_sanitizes_and_rejects_bad_json" {
+    // Arrange: weld repo inspect JSON responses covering standard, messy, empty, missing, and invalid JSON.
+    let standard = "{\"name\":\"rules_blood\"}\n"
+    let messy = "{\"name\":\"My.Lib-v2\"}\n"
+    let empty = "{\"name\":\"   \"}\n"
+    let missing = "{}\n"
+    let invalid = "not-json"
+
+    // Act: parse repo names.
+    let r1 = wsu.weld.parse_repo_inspect_name(standard)?
+    let r2 = wsu.weld.parse_repo_inspect_name(messy)?
+    let r3 = wsu.weld.parse_repo_inspect_name(empty)?
+    let r4 = wsu.weld.parse_repo_inspect_name(missing)?
+    let bad_err = match (try wsu.weld.parse_repo_inspect_name(invalid)) {
+        .Err(wsu.error.WsuError { message }) => message
+        .Ok(_) => ""
+    }
+
+    // Assert: names are sanitized, empty/missing yield None, and malformed JSON fails cleanly.
+    assert r1 == .Some("rules_blood")
+    assert r2 == .Some("my_lib_v2")
+    assert r3 is .None
+    assert r4 is .None
+    assert bad_err.contains("invalid JSON")
+}
+
+test "add_and_remove_to_workspace_filesystem_wires_and_cleans_weld" {
+    provide { std.sys.Host } {
+        // Arrange: workspace with named and unnamed Weld repos, a plain folder, and a fake weld binary.
+        let tmp = std.r#test.TempDir.with_prefix("wsu-weld-fs-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let named = std.path.join(root, "rules-blood")
+        let unnamed = std.path.join(root, "my-app")
+        let plain = std.path.join(root, "notes")
+        std.sys.Fs.make_dir_all(named)?
+        std.sys.Fs.make_dir_all(unnamed)?
+        std.sys.Fs.make_dir_all(plain)?
+        std.sys.write_text(std.path.join(named, "WELD"), "repo(name = \"rules_blood\")\n")?
+        std.sys.write_text(std.path.join(unnamed, "WELD"), "repo()\n")?
+        let fake_weld = std.path.join(root, "fake-weld")
+        std.sys.write_text(
+            fake_weld,
+            r#"#!/usr/bin/env sh
+if [ "${1:-}" = "repo" ]; then
+  if printf '%s' "$4" | grep -q "rules-blood$"; then
+    printf '{"name":"rules_blood"}\n'
+  else
+    printf '{"name":""}\n'
+  fi
+  exit 0
+fi
+echo "weld 0.1.0"
+"#,
+        )?
+        let exec = wsu.process.ExecEnv {
+            cwd: root.clone()
+            bin_overrides: [wsu.process.EnvVar { key: "weld", value: fake_weld.clone() }]
+        }
+        let _ = wsu.process.run(wsu.process.ExecEnv { cwd: "" }, "chmod", ["+x", fake_weld])?
+
+        // Act: detect repos, wire both Weld repos, then remove rules-blood.
+        let named_is_repo = wsu.weld.is_repo(root, "rules-blood")
+        let plain_is_repo = wsu.weld.is_repo(root, "notes")
+        let r1 = wsu.weld.add_to_workspace(exec, root, "rules-blood")?
+        let r2 = wsu.weld.add_to_workspace(exec, root, "my-app")?
+        let after_add = std.sys.Fs.read_text(std.path.join(root, "WELD"))?
+        let removed_named = wsu.weld.remove_from_workspace(root, "rules-blood")?
+        let removed_missing = wsu.weld.remove_from_workspace(root, "rules-blood")?
+        let overrides = wsu.weld.workspace_overrides(root)?
+
+        // Assert: WELD detection works, empty inspect name falls back to dir name, and remove cleans up.
+        assert named_is_repo
+        assert !plain_is_repo
+        assert r1 == wsu.weld.WireResult { repo_name: "rules_blood" }
+        assert r2 == wsu.weld.WireResult { repo_name: "my_app" }
+        assert after_add.contains("# wsu:local:rules_blood\nlocal_repo(name = \"rules_blood\", path = \"rules-blood\")\n")
+        assert after_add.contains("# wsu:local:my_app\nlocal_repo(name = \"my_app\", path = \"my-app\")\n")
+        assert removed_named
+        assert !removed_missing
+        assert overrides == [wsu.weld.WeldOverride { repo_name: "my_app", path: "my-app", managed: true }]
+    }
+}
+
+test "add_override_to_content_empty_file_writes_and_removes_cleanly" {
+    // Arrange: completely empty WELD content.
+    let initial = ""
+
+    // Act: add a managed override and then remove it.
+    let added = wsu.weld.add_override_to_content(initial, "rules_blood", "rules-blood")
+    let removed = wsu.weld.remove_override_from_content(added, "rules-blood")
+
+    // Assert: override is emitted cleanly and removal leaves an empty file.
+    assert added == """
+    # wsu:local:rules_blood
+    local_repo(name = "rules_blood", path = "rules-blood")
+
+    """
+    assert removed == ""
+}
+
+test "add_override_to_content_duplicate_repo_id_collapses_to_single_entry" {
+    // Arrange: malformed WELD with duplicate entries for the same repo_id.
+    let initial = """
+    local_repo(name = "my_lib", path = "vendor/a")
+    local_repo(name = "my_lib", path = "vendor/b")
+
+    """
+
+    // Act: wire my_lib to a local directory.
+    let added = wsu.weld.add_override_to_content(initial, "my_lib", "my-lib")
+    let overrides = wsu.weld.parse_workspace_overrides(added)
+
+    // Assert: only one managed override is emitted and duplicate entries collapse.
+    assert overrides == [wsu.weld.WeldOverride { repo_name: "my_lib", path: "my-lib", managed: true }]
+    assert added == """
+    # wsu:original:local_repo(name = "my_lib", path = "vendor/a")
+    # wsu:local:my_lib
+    local_repo(name = "my_lib", path = "my-lib")
+
+    """
+}
+
+test "add_override_to_content_existing_managed_entry_different_path_preserves_true_original" {
+    // Arrange: managed override that previously replaced a hand-written entry.
+    let initial = """
+    # wsu:original:local_repo(name = "my_lib", path = "vendor/my_lib")
+    # wsu:local:my_lib
+    local_repo(name = "my_lib", path = "old-my-lib")
+
+    """
+
+    // Act: point the same repo_id at a new local directory, then remove it.
+    let updated = wsu.weld.add_override_to_content(initial, "my_lib", "new-my-lib")
+    let removed = wsu.weld.remove_override_from_content(updated, "new-my-lib")
+
+    // Assert: no orphaned local marker is left behind and removal restores the original hand-written line.
+    assert updated == """
+    # wsu:original:local_repo(name = "my_lib", path = "vendor/my_lib")
+    # wsu:local:my_lib
+    local_repo(name = "my_lib", path = "new-my-lib")
+
+    """
+    assert removed == """
+    local_repo(name = "my_lib", path = "vendor/my_lib")
+
+    """
+}

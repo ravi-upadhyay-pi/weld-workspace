@@ -79,7 +79,7 @@ test "help and version flags work globally and per subcommand" {
     assert long_help.kind == cli.UsageKind.Help { level: .Long }
     let root = cli.show(move long_help)
     assert root.contains("Usage: wsu [COMMAND]")
-    assert root.contains("Buck2")
+    assert root.contains("Weld")
     assert root.contains("Legend: A: ahead, B: behind, D: diverged, S: synced, N: new, *: active branch")
     assert !root.contains("Bazel")
     assert !root.contains("create")

@@ -1,4 +1,4 @@
-load("@rules_blood//buck2:defs.bzl", "blood_binary", "blood_library", "blood_lint", "blood_test")
+load("@rules_blood//weld:defs.bzl", "blood_binary", "blood_library", "blood_lint", "blood_test")
 
 # Blood capability effects granted to `wsu` packages (wall clock, env vars, filesystem, subprocesses, stdio).
 CAPS = [
@@ -31,7 +31,7 @@ blood_binary(
     deps = [":lib"],
 )
 
-# Unit and integration test suite executed by `buck2 test //:test` (or `UPDATE_GOLDENS=1 buck2 run //:test`).
+# Unit and integration test suite executed by `weld test //:test`.
 blood_test(
     name = "test",
     package_name = "wsu.tests",
@@ -44,7 +44,7 @@ blood_test(
     ],
 )
 
-# Static linter target checking all Blood sources in `src/` via `buck2 test //:lint`.
+# Static linter target checking all Blood sources in `src/` via `weld test //:lint`.
 blood_lint(
     name = "lint",
     package_name = "wsu.lint",

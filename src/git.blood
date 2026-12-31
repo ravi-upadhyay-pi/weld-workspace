@@ -16,7 +16,7 @@ priv struct Branch {
     active: bool
 }
 
-/// Aggregated Git and Buck2 workspace status for one member repository.
+/// Aggregated Git and Weld workspace status for one member repository.
 priv struct RepoStatus {
     name: str
     workspace_tags: Vec<str>
@@ -26,7 +26,7 @@ priv struct RepoStatus {
     last_fetch_unix: Option<u64> = .None
 }
 
-/// A build-file entry that points a Buck2 cell at a local path.
+/// A manifest entry that points a Weld repo at a local path.
 priv struct Override {
     path: str
     tag: str
@@ -186,8 +186,8 @@ pub fn status_text(
     text.finish()
 }
 
-/// Discovers member repositories from immediate child directories containing `.git` plus `.buckconfig` overrides.
-/// Missing `wsu`-managed Buck2 overrides are included with `missing = true`.
+/// Discovers member repositories from immediate child directories containing `.git` plus `WELD` overrides.
+/// Missing `wsu`-managed Weld overrides are included with `missing = true`.
 priv fn collect_statuses(
     exec: wsu.process.ExecEnv,
     remote: str,
@@ -230,10 +230,10 @@ priv fn collect_statuses(
 
 priv fn list_overrides(root: str) -> Vec<Override> needs { std.sys.Fs } fails { wsu.error.WsuError } {
     let overrides: Vec<Override> = []
-    for entry in wsu.buck2.workspace_overrides(root)? {
+    for entry in wsu.weld.workspace_overrides(root)? {
         overrides.push(Override {
             path: wsu.workspace.normalize_rel_path(entry.path)
-            tag: "buck2:${entry.cell_name}"
+            tag: "weld:${entry.repo_name}"
             managed: entry.managed
         })
     }
@@ -403,7 +403,7 @@ priv fn attention_group(status: RepoStatus) -> u64 {
     }
 }
 
-/// Formats one repository status line with aligned name, branch/sync markers (`A`/`B`/`D`/`N`/`S`, `*`), and Buck2 cell tags.
+/// Formats one repository status line with aligned name, branch/sync markers (`A`/`B`/`D`/`N`/`S`, `*`), and Weld repo tags.
 priv fn format_status(status: RepoStatus, name_width: u64, now_unix: u64) -> str {
     let details: Vec<str> = []
     if status.missing {
