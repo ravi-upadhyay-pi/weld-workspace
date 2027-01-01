@@ -1,161 +1,213 @@
-namespace wsu.ops
+namespace ww.ops
 
 /// Runs a parsed command.
 pub fn execute(
-    exec: wsu.process.ExecEnv,
-    command: wsu.cli.Command,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
+    exec: ww.process.ExecEnv,
+    command: ww.cli.Command,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
     match command {
-        .Add { repo_name, url } => add(exec, repo_name, url)?
+        .Add { repo_name, source } => add(exec, repo_name, source)?
         .Remove { repo_name, force } => remove(exec, repo_name, force)?
-        .Status { remote } => write_stdout(wsu.git.status_text(workspace_of(exec)?, remote)?)?
-        .Init { name, but } => init(exec, name, but)?
-        .Worktree { command: wt } => wsu.worktree.execute(exec, wt)?
+        .Status { remote } => write_stdout(ww.git.status_text(workspace_of(exec)?, remote)?)?
+        .Init { options } => init(exec, options)?
+        .Worktree { command: wt } => ww.worktree.execute(exec, wt)?
+        .Gh { command: gh } => ww.gh.execute(exec, gh)?
     }
 }
 
-/// Creates a new plain-directory Weld workspace with `.wsu.toml`, starter `WELD`, and `README.md`.
+/// Creates a new plain-directory Weld workspace with `weld-workspace.toml`, starter `WELD`, and `README.md`.
 priv fn init(
-    exec: wsu.process.ExecEnv,
-    name: str,
-    but: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
-    if wsu.workspace.find_workspace_root(exec.cwd) is .Some(_) {
-        fail wsu.error.msg("This command must be run outside of an existing workspace.")
+    exec: ww.process.ExecEnv,
+    options: ww.cli.InitOptions,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
+    if ww.workspace.find_workspace_root(exec.cwd) is .Some(_) {
+        fail ww.error.msg("This command must be run outside of an existing workspace.")
     }
-    require_absent(exec, name)?
-    wsu.weld.require_weld(exec)?
-    info_line("Initializing workspace '$name'...")?
-    let workspace = exec.with_cwd(exec.path(name))
-    wsu.workspace.create_dir(workspace.cwd)?
-    let vcs = if but { "but" } else { "git" }
-    wsu.workspace.write_config(workspace.cwd, wsu.workspace.WorkspaceConfig { vcs })?
-    wsu.workspace.write_text(workspace.path("README.md"), "# $name\n")?
-    wsu.workspace.write_text(workspace.path("WELD"), wsu.weld.starter_manifest())?
+    require_absent(exec, options.name)?
+    ww.weld.require_weld(exec)?
+    info_line("Initializing workspace '${options.name}'...")?
+    let workspace = exec.with_cwd(exec.path(options.name))
+    ww.workspace.create_dir(workspace.cwd)?
+    let vcs = if options.but { "but" } else { "git" }
+    let config = ww.workspace.WorkspaceConfig {
+        vcs
+        main_branch: options.main_branch.clone()
+        ws_branch: options.ws_branch.clone()
+        gh: options.gh.clone()
+    }
+    ww.workspace.write_config(workspace.cwd, config)?
+    ww.workspace.write_text(workspace.path("README.md"), "# ${options.name}\n")?
+    ww.workspace.write_text(workspace.path("WELD"), ww.weld.starter_manifest())?
     info_line("Success.")?
 }
 
-/// Clones `url` into `<workspace>/<repo_name>` and wires it into `WELD` if it is a Weld repo.
-/// In `vcs = "but"` workspaces, forces file-backed Git refs during clone and initializes GitButler.
+/// Resolves `source` using `weld-workspace.toml` defaults, clones the repository, checks out `ws_branch` if set, and wires `WELD`.
 priv fn add(
-    exec: wsu.process.ExecEnv,
+    exec: ww.process.ExecEnv,
+    repo_name: str,
+    source: ww.cli.AddSource,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
+    let (workspace, config) = workspace_with_config(exec)?
+    let url = match source {
+        .Url { url } => url
+        .Repo { owner, https } => {
+            let resolved_owner = owner ?? config.gh.owner ?? fail ww.error.msg(
+                "missing owner for '$repo_name': pass -u <user>, pass a full repository URL, or set [gh] owner in weld-workspace.toml",
+            )
+            let protocol = if https { "https" } else { ww.gh.normalize_protocol(config.gh.protocol ?? ww.gh.DEFAULT_PROTOCOL)? }
+            ww.gh.remote_url(ww.gh.RemoteInfo {
+                host: ww.gh.effective_host(config.gh.host)
+                owner: resolved_owner.clone()
+                repo: repo_name.clone()
+                protocol
+            })
+        }
+    }
+    add_url(workspace, config, repo_name, url)?
+    info_line("Success.")?
+}
+
+/// Clones `url` into `<workspace>/<repo_name>`, checks out `ws_branch` if configured, wires `WELD`, and sets up GitButler.
+pub fn add_url(
+    workspace: ww.process.ExecEnv,
+    config: ww.workspace.WorkspaceConfig,
     repo_name: str,
     url: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
-    let workspace = workspace_of(exec)?
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
     require_absent(workspace, repo_name)?
-    let use_but = wsu.gitbutler.is_workspace_enabled(workspace.cwd)
+    let use_but = config.vcs == "but"
     info_line("Cloning '$repo_name' from '$url'...")?
-    if use_but {
-        // GitButler requires file-backed Git refs even on machines where Git defaults to reftable.
-        git(workspace, ["-c", "init.defaultRefFormat=files", "clone", "--", url.clone(), repo_name.clone()])?
-    } else {
-        git(workspace, ["clone", "--", url.clone(), repo_name.clone()])?
+    ww.git.clone_repo(workspace, url, repo_name, use_but)?
+    finalize_added_repo(workspace, config, repo_name, use_but)?
+}
+
+/// Checks out `ws_branch` (when configured), wires `WELD`, and runs `but setup` (when `vcs = "but"`).
+pub fn finalize_added_repo(
+    workspace: ww.process.ExecEnv,
+    config: ww.workspace.WorkspaceConfig,
+    repo_name: str,
+    use_but: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
+    let repo_exec = workspace.with_cwd(workspace.path(repo_name))
+    if config.ws_branch is .Some(ws_branch) && !ws_branch.is_empty() {
+        if ww.git.checkout_ws_branch(repo_exec, ws_branch, config.main_branch)? {
+            info_line("Checked out branch '$ws_branch' in '$repo_name'.")?
+        }
     }
     wire(workspace, workspace.cwd, repo_name)?
     if use_but {
         info_line("Setting up GitButler in '$repo_name'...")?
-        wsu.gitbutler.setup_repo(workspace.with_cwd(workspace.path(repo_name)), repo_name)?
+        ww.gitbutler.setup_repo(repo_exec, repo_name)?
     }
-    info_line("Success.")?
 }
 
 /// Unwires `repo_name` from `WELD` and removes its cloned directory (blocking on unsaved work unless `force` is set).
 priv fn remove(
-    exec: wsu.process.ExecEnv,
+    exec: ww.process.ExecEnv,
     repo_name: str,
     force: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
     let workspace = workspace_of(exec)?
-    let target = wsu.workspace.normalize_rel_path(repo_name)
+    let target = ww.workspace.normalize_rel_path(repo_name)
     if target.is_empty() || target == "." || target == ".." {
-        fail wsu.error.msg("invalid repository name '$repo_name'.")
+        fail ww.error.msg("invalid repository name '$repo_name'.")
     }
+    remove_local(workspace, target, force)?
+    info_line("Success.")?
+}
+
+/// Unwires `target` from `WELD` and deletes `<workspace>/<target>`, checking unsaved work unless `force` is set.
+pub fn remove_local(
+    workspace: ww.process.ExecEnv,
+    target: str,
+    force: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
     let repo_dir = workspace.path(target)
-    let is_git_repo = wsu.workspace.path_exists(std.path.join(repo_dir, ".git"))
+    let is_git_repo = ww.workspace.is_git_repo(repo_dir)
     if is_git_repo && !force {
-        require_no_unsaved_work(workspace, target)?
+        require_no_unsaved_work(workspace, target, "ww remove --force $target")?
     }
     let was_wired = unwire(workspace.cwd, target)?
     if is_git_repo {
         info_line("Removing repository '$target'...")?
-        wsu.workspace.remove_tree(repo_dir)?
+        ww.workspace.remove_tree(repo_dir)?
     } else if !was_wired {
-        fail wsu.error.msg("'$repo_name' is not a repository or a Weld override in this workspace.")
+        fail ww.error.msg("'$target' is not a repository or a Weld override in this workspace.")
     }
-    info_line("Success.")?
 }
 
 /// Fails if the repository at `path` has uncommitted changes, untracked files, stashes, or unpushed commits.
-priv fn require_no_unsaved_work(
-    workspace: wsu.process.ExecEnv,
+pub fn require_no_unsaved_work(
+    workspace: ww.process.ExecEnv,
     path: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    force_hint: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
     let repo = workspace.with_cwd(workspace.path(path))
-    let work = wsu.git.unsaved_work(repo)?
+    let work = ww.git.unsaved_work(repo)?
     if !work.is_empty() {
-        fail wsu.error.msg("'$path' has ${std.text.join(work, ", ")}. Commit and push first, or discard them with 'wsu remove --force $path'.")
+        fail ww.error.msg("'$path' has ${std.text.join(work, ", ")}. Commit and push first, or discard them with '$force_hint'.")
     }
 }
 
-/// Returns `exec` moved to the workspace root containing `.wsu.toml`, so commands work from any subdirectory.
-/// Also reads and validates `.wsu.toml` so unreadable or malformed workspace markers fail early.
+/// Returns `exec` moved to the workspace root containing `weld-workspace.toml`, so commands work from any subdirectory.
+/// Also reads and validates `weld-workspace.toml` so unreadable or malformed workspace markers fail early.
 pub fn workspace_of(
-    exec: wsu.process.ExecEnv,
-) -> wsu.process.ExecEnv needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let .Some(root) = wsu.workspace.find_workspace_root(exec.cwd) else {
-        fail wsu.error.msg("This command must be run inside a wsu workspace (no .wsu.toml found in current or parent directories).")
-    }
-    let _ = wsu.workspace.read_config(root)?
-    exec.with_cwd(root)
+    exec: ww.process.ExecEnv,
+) -> ww.process.ExecEnv needs { std.sys.Fs } fails { ww.error.WwError } {
+    workspace_with_config(exec)?.0
 }
 
-priv fn require_absent(
-    parent: wsu.process.ExecEnv,
+/// Returns `(workspace_exec, config)` rooted at the nearest ancestor containing `weld-workspace.toml`.
+pub fn workspace_with_config(
+    exec: ww.process.ExecEnv,
+) -> (ww.process.ExecEnv, ww.workspace.WorkspaceConfig) needs { std.sys.Fs } fails { ww.error.WwError } {
+    let .Some(root) = ww.workspace.find_workspace_root(exec.cwd) else {
+        fail ww.error.msg("This command must be run inside a ww workspace (no weld-workspace.toml found in current or parent directories).")
+    }
+    let config = ww.workspace.read_config(root)?
+    (exec.with_cwd(root), config)
+}
+
+/// Fails if `<parent>/<name>` already exists.
+pub fn require_absent(
+    parent: ww.process.ExecEnv,
     name: str,
-) needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    if wsu.workspace.path_exists(parent.path(name)) {
-        fail wsu.error.msg("Directory '$name' already exists.")
+) needs { std.sys.Fs } fails { ww.error.WwError } {
+    if ww.workspace.path_exists(parent.path(name)) {
+        fail ww.error.msg("Directory '$name' already exists.")
     }
 }
 
 /// Wires the Weld checkout of `repo_name` into the workspace `WELD`.
 pub fn wire(
-    exec: wsu.process.ExecEnv,
+    exec: ww.process.ExecEnv,
     root: str,
     repo_name: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
-    if !wsu.weld.is_repo(root, repo_name) {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
+    if !ww.weld.is_repo(root, repo_name) {
         return
     }
-    let outcome = wsu.weld.add_to_workspace(exec, root, repo_name)?
+    let outcome = ww.weld.add_to_workspace(exec, root, repo_name)?
     info_line("Added Weld repo '${outcome.repo_name}' ($repo_name) to WELD.")?
 }
 
 /// Undoes `wire`. Returns false when nothing pointed at `repo_name`.
-priv fn unwire(root: str, repo_name: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { wsu.error.WsuError } {
-    if !wsu.weld.remove_from_workspace(root, repo_name)? {
+pub fn unwire(root: str, repo_name: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { ww.error.WwError } {
+    if !ww.weld.remove_from_workspace(root, repo_name)? {
         return false
     }
     info_line("Removed Weld repo override for '$repo_name' from WELD.")?
     true
 }
 
-priv fn git(
-    exec: wsu.process.ExecEnv,
-    args: Vec<str>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
-    let _ = wsu.process.run(exec, "git", args)?
-}
-
-pub fn info_line(message: str) needs { std.sys.Stdio } fails { wsu.error.WsuError } {
+pub fn info_line(message: str) needs { std.sys.Stdio } fails { ww.error.WwError } {
     write_stdout("$message\n")?
 }
 
-pub fn write_stdout(text: str) needs { std.sys.Stdio } fails { wsu.error.WsuError } {
+pub fn write_stdout(text: str) needs { std.sys.Stdio } fails { ww.error.WwError } {
     try {
         std.sys.Stdio.write_out(text)?
     } catch {
-        e => fail wsu.error.from_io("failed to write to stdout", e)
+        e => fail ww.error.from_io("failed to write to stdout", e)
     }
 }

@@ -1,6 +1,6 @@
 Show status of all git repos in workspace
 
-Usage: wsu status [OPTIONS]
+Usage: ww status [OPTIONS]
 
 Options:
   -r, --remote <REMOTE>  Git remote name [default: origin]

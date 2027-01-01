@@ -1,7 +1,7 @@
-namespace wsu.gitbutler
+namespace ww.gitbutler
 
 // GitButler checks out a synthetic `gitbutler/workspace` branch combining active virtual branches
-// on top of `gitbutler/target`; `wsu` hides both internal branches and surfaces the virtual branches instead.
+// on top of `gitbutler/target`; `ww` hides both internal branches and surfaces the virtual branches instead.
 priv const WORKSPACE_BRANCH: str = "gitbutler/workspace"
 priv const TARGET_BRANCH: str = "gitbutler/target"
 
@@ -34,30 +34,31 @@ pub fn is_workspace_branch(branch: str) -> bool {
     branch == WORKSPACE_BRANCH
 }
 
-/// Returns true when `branch` is an internal GitButler branch that `wsu` hides.
+/// Returns true when `branch` is an internal GitButler branch that `ww` hides.
 pub fn is_internal_branch(branch: str) -> bool {
     branch == WORKSPACE_BRANCH || branch == TARGET_BRANCH
 }
 
-/// Returns true when the workspace `.wsu.toml` configures `vcs = "but"`.
-pub fn is_workspace_enabled(workspace_root: str) -> bool needs { std.sys.Fs } {
-    match (try wsu.workspace.read_config(workspace_root)) {
-        .Ok(config) => config.vcs == "but"
-        .Err(_) => false
+/// Ensures the `but` CLI binary is available on `PATH` (or via `ExecEnv.bin_overrides`).
+pub fn require_but(
+    exec: ww.process.ExecEnv,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    if ww.process.try_run(exec, "but", ["--version"]) is .None {
+        fail ww.error.msg("but CLI not found on PATH (workspace uses vcs = \"but\" in weld-workspace.toml; ensure 'but' is installed on PATH)")
     }
 }
 
 /// Verifies and initializes GitButler inside a newly cloned repository by running `but setup`.
 /// In `but` 0.23+, `but setup` is a fast no-op that still confirms `but` is installed on `PATH`.
 pub fn setup_repo(
-    repo: wsu.process.ExecEnv,
+    repo: ww.process.ExecEnv,
     repo_name: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
     try {
-        let _ = wsu.process.run(repo, "but", ["setup"])?
+        let _ = ww.process.run(repo, "but", ["setup"])?
     } catch {
-        wsu.error.WsuError { message } => fail wsu.error.msg(
-            "failed to initialize GitButler in '$repo_name' (workspace uses vcs = \"but\" in .wsu.toml; ensure 'but' is installed on PATH): $message",
+        ww.error.WwError { message } => fail ww.error.msg(
+            "failed to initialize GitButler in '$repo_name' (workspace uses vcs = \"but\" in weld-workspace.toml; ensure 'but' is installed on PATH): $message",
         )
     }
 }
@@ -66,9 +67,9 @@ pub fn setup_repo(
 /// Prefers `but status --json`, falls back to `<git-dir>/gitbutler/virtual_branches.toml`,
 /// and finally resolves the configured or default target branch.
 pub fn workspace_branches(
-    repo: wsu.process.ExecEnv,
+    repo: ww.process.ExecEnv,
 ) -> WorkspaceBranches needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if wsu.process.try_run(repo, "but", ["status", "--json"]) is .Some(json_text) {
+    if ww.process.try_run(repo, "but", ["status", "--json"]) is .Some(json_text) {
         if parse_status_json(json_text) is .Some(branches) {
             if !branches.is_empty() {
                 return .Virtual { branches: move branches }
@@ -88,7 +89,7 @@ pub fn workspace_branches(
 
 /// Counts active virtual branches with unpushed state that lack unpushed commits in `refs/heads`.
 pub fn unpushed_virtual_branch_count(
-    repo: wsu.process.ExecEnv,
+    repo: ww.process.ExecEnv,
 ) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Virtual { branches } = workspace_branches(repo) else {
         return 0
@@ -96,7 +97,7 @@ pub fn unpushed_virtual_branch_count(
     let count: u64 = 0
     for vb in branches {
         let head_ref = "refs/heads/${vb.name}"
-        let has_local_unpushed = match wsu.process.try_run(repo, "git", ["rev-list", head_ref, "--not", "--remotes"]) {
+        let has_local_unpushed = match ww.process.try_run(repo, "git", ["rev-list", head_ref, "--not", "--remotes"]) {
             .Some(commits) => !commits.trim().is_empty()
             .None => false
         }
@@ -117,31 +118,31 @@ pub fn unpushed_virtual_branch_count(
 
 /// Returns true when any remote has a branch named `branch`.
 pub fn has_remote_branch(
-    repo: wsu.process.ExecEnv,
+    repo: ww.process.ExecEnv,
     branch: str,
 ) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let refs = wsu.process.try_run(repo, "git", ["for-each-ref", "--format=%(refname)", "refs/remotes/*/$branch"]) ?? ""
+    let refs = ww.process.try_run(repo, "git", ["for-each-ref", "--format=%(refname)", "refs/remotes/*/$branch"]) ?? ""
     !refs.trim().is_empty()
 }
 
 /// Resolves the GitButler target branch from `gitbutler.project.targetref`, `origin/HEAD`, or `main`/`master`.
-pub fn target_branch(repo: wsu.process.ExecEnv) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if wsu.process.try_run(repo, "git", ["config", "--get", "gitbutler.project.targetref"]) is .Some(target_ref) {
+pub fn target_branch(repo: ww.process.ExecEnv) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if ww.process.try_run(repo, "git", ["config", "--get", "gitbutler.project.targetref"]) is .Some(target_ref) {
         let cleaned = clean_ref_name(target_ref)
         if !cleaned.is_empty() {
             return .Some(move cleaned)
         }
     }
-    if wsu.process.try_run(repo, "git", ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]) is .Some(sym) {
+    if ww.process.try_run(repo, "git", ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]) is .Some(sym) {
         let cleaned = clean_ref_name(sym)
         if !cleaned.is_empty() {
             return .Some(move cleaned)
         }
     }
-    if wsu.process.try_run(repo, "git", ["show-ref", "--verify", "--quiet", "refs/heads/main"]) is .Some(_) {
+    if ww.process.try_run(repo, "git", ["show-ref", "--verify", "--quiet", "refs/heads/main"]) is .Some(_) {
         return .Some("main")
     }
-    if wsu.process.try_run(repo, "git", ["show-ref", "--verify", "--quiet", "refs/heads/master"]) is .Some(_) {
+    if ww.process.try_run(repo, "git", ["show-ref", "--verify", "--quiet", "refs/heads/master"]) is .Some(_) {
         return .Some("master")
     }
     .None
@@ -203,7 +204,7 @@ pub fn parse_virtual_branches_toml(content: str) -> Vec<str> {
     let heads: Vec<TomlHead> = []
     let section = TomlSection.None
     for raw_line in content.lines() {
-        let line = wsu.workspace.strip_toml_comment(raw_line).trim()
+        let line = ww.workspace.strip_toml_comment(raw_line).trim()
         if line.is_empty() {
             continue
         }
@@ -228,7 +229,7 @@ pub fn parse_virtual_branches_toml(content: str) -> Vec<str> {
             }
             continue
         }
-        let .Some(eq) = wsu.workspace.find_unquoted_byte(line, '=') else {
+        let .Some(eq) = ww.workspace.find_unquoted_byte(line, '=') else {
             continue
         }
         let key = unquote_toml_key(line[0..eq].trim())
@@ -261,7 +262,7 @@ pub fn parse_virtual_branches_toml(content: str) -> Vec<str> {
     active
 }
 
-priv fn target_fallback(repo: wsu.process.ExecEnv) -> WorkspaceBranches needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn target_fallback(repo: ww.process.ExecEnv) -> WorkspaceBranches needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     match target_branch(repo) {
         .Some(name) => .Target { name: move name }
         .None => .None
@@ -269,8 +270,8 @@ priv fn target_fallback(repo: wsu.process.ExecEnv) -> WorkspaceBranches needs { 
 }
 
 /// Reads `<git-dir>/gitbutler/virtual_branches.toml` as a fallback when `but` is absent or fails.
-priv fn read_virtual_branches_toml(repo: wsu.process.ExecEnv) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let raw_git_dir = (wsu.process.try_run(repo, "git", ["rev-parse", "--git-dir"]) ?? "").trim()
+priv fn read_virtual_branches_toml(repo: ww.process.ExecEnv) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let raw_git_dir = (ww.process.try_run(repo, "git", ["rev-parse", "--git-dir"]) ?? "").trim()
     if raw_git_dir.is_empty() {
         return .None
     }
@@ -466,7 +467,7 @@ priv fn apply_branch_field(
             }
         }
         "name" => {
-            if wsu.workspace.unquote_toml_str(value) is .Some(name) {
+            if ww.workspace.unquote_toml_str(value) is .Some(name) {
                 branches[index].name = move name
             }
         }
@@ -483,7 +484,7 @@ priv fn apply_branch_field(
 priv fn apply_head_field(mut heads: Vec<TomlHead>, index: u64, key: str, value: str) {
     match key {
         "name" => {
-            if wsu.workspace.unquote_toml_str(value) is .Some(name) {
+            if ww.workspace.unquote_toml_str(value) is .Some(name) {
                 heads[index].name = move name
             }
         }
@@ -509,12 +510,12 @@ priv fn parse_inline_heads(inner: str, branch_id: str, mut heads: Vec<TomlHead>)
         }
         let head = TomlHead { branch_id: branch_id.clone() }
         for pair in split_unquoted(inner[(i + 1)..close], ',') {
-            if wsu.workspace.find_unquoted_byte(pair, '=') is .Some(eq) {
+            if ww.workspace.find_unquoted_byte(pair, '=') is .Some(eq) {
                 let k = unquote_toml_key(pair[0..eq].trim())
                 let v = pair[(eq + 1)..pair.len()].trim()
                 match k {
                     "name" => {
-                        if wsu.workspace.unquote_toml_str(v) is .Some(name) {
+                        if ww.workspace.unquote_toml_str(v) is .Some(name) {
                             head.name = move name
                         }
                     }
@@ -605,7 +606,7 @@ priv fn split_unquoted(s: str, sep: u8) -> Vec<str> {
 }
 
 priv fn unquote_toml_key(raw: str) -> str {
-    wsu.workspace.unquote_toml_str(raw) ?? raw.clone()
+    ww.workspace.unquote_toml_str(raw) ?? raw.clone()
 }
 
 priv fn parse_toml_bool(raw: str) -> Option<bool> {

@@ -1,8 +1,8 @@
-namespace wsu.cli_tests
+namespace ww.cli_tests
 
 /// Asserts that `parse_args` fails with a `cli.Usage` outcome (help, version, or parse error) and returns it.
 priv fn expect_usage(args: Vec<str>) -> cli.Usage needs { std.test.Asserts } {
-    match (try wsu.cli.parse_args(args)) {
+    match (try ww.cli.parse_args(args)) {
         .Err(u) => u
         .Ok(_) => {
             std.test.fail_msg("expected usage outcome, got Ok")
@@ -12,65 +12,204 @@ priv fn expect_usage(args: Vec<str>) -> cli.Usage needs { std.test.Asserts } {
 }
 
 test "no arguments defaults to status origin" {
-    assert wsu.cli.parse_args([])? == wsu.cli.Command.Status { remote: "origin" }
+    assert ww.cli.parse_args([])? == ww.cli.Command.Status { remote: "origin" }
 }
 
 test "parses all subcommands and flag styles" {
-    assert wsu.cli.parse_args(["status"])? == wsu.cli.Command.Status { remote: "origin" }
-    assert wsu.cli.parse_args(["status", "-r", "upstream"])? == wsu.cli.Command.Status { remote: "upstream" }
-    assert wsu.cli.parse_args(["status", "--remote=fork"])? == wsu.cli.Command.Status { remote: "fork" }
+    assert ww.cli.parse_args(["status"])? == ww.cli.Command.Status { remote: "origin" }
+    assert ww.cli.parse_args(["status", "-r", "upstream"])? == ww.cli.Command.Status { remote: "upstream" }
+    assert ww.cli.parse_args(["status", "--remote=fork"])? == ww.cli.Command.Status { remote: "fork" }
 
-    assert wsu.cli.parse_args(["init", "ws"])? == wsu.cli.Command.Init { name: "ws", but: false }
-    assert wsu.cli.parse_args(["init", "ws", "--but"])? == wsu.cli.Command.Init { name: "ws", but: true }
+    assert ww.cli.parse_args(["init", "ws"])? == ww.cli.Command.Init {
+        options: ww.cli.InitOptions {
+            name: "ws"
+            but: false
+            main_branch: .None
+            ws_branch: .None
+            gh: ww.workspace.GhConfig {}
+        }
+    }
+    assert ww.cli.parse_args(["init", "ws", "--but"])? == ww.cli.Command.Init {
+        options: ww.cli.InitOptions {
+            name: "ws"
+            but: true
+            main_branch: .None
+            ws_branch: .None
+            gh: ww.workspace.GhConfig {}
+        }
+    }
+    assert ww.cli.parse_args([
+        "init",
+        "ws",
+        "--owner",
+        "alice",
+        "--visibility",
+        "public",
+        "--protocol",
+        "https",
+        "--main-branch",
+        "trunk",
+        "--ws-branch",
+        "dev",
+        "--license",
+        "Apache-2.0",
+        "--template",
+        "tpl-repo",
+        "--host",
+        "ghe.example.com",
+    ])? == ww.cli.Command.Init {
+        options: ww.cli.InitOptions {
+            name: "ws"
+            but: false
+            main_branch: .Some("trunk")
+            ws_branch: .Some("dev")
+            gh: ww.workspace.GhConfig {
+                owner: .Some("alice")
+                visibility: .Some("public")
+                protocol: .Some("https")
+                license: .Some("Apache-2.0")
+                template: .Some("tpl-repo")
+                host: .Some("ghe.example.com")
+            }
+        }
+    }
 
-    assert wsu.cli.parse_args(["add", "my-lib", "-u", "alice"])?
-        == wsu.cli.Command.Add { repo_name: "my-lib", url: "git@github.com:alice/my-lib.git" }
-    assert wsu.cli.parse_args(["add", "my-lib", "-u", "alice", "--https"])?
-        == wsu.cli.Command.Add { repo_name: "my-lib", url: "https://github.com/alice/my-lib.git" }
-    assert wsu.cli.parse_args(["add", "git@github.com:alice/rules-blood.git"])?
-        == wsu.cli.Command.Add { repo_name: "rules-blood", url: "git@github.com:alice/rules-blood.git" }
-    assert wsu.cli.parse_args(["add", "https://github.com/alice/rules-rolldown/"])?
-        == wsu.cli.Command.Add { repo_name: "rules-rolldown", url: "https://github.com/alice/rules-rolldown" }
-    assert wsu.cli.parse_args(["add", "/tmp/repos/shared-lib.git"])?
-        == wsu.cli.Command.Add { repo_name: "shared-lib", url: "/tmp/repos/shared-lib.git" }
+    assert ww.cli.parse_args(["add", "my-lib"])?
+        == ww.cli.Command.Add {
+            repo_name: "my-lib"
+            source: ww.cli.AddSource.Repo { owner: .None, https: false }
+        }
+    assert ww.cli.parse_args(["add", "my-lib", "-u", "alice"])?
+        == ww.cli.Command.Add {
+            repo_name: "my-lib"
+            source: ww.cli.AddSource.Repo { owner: .Some("alice"), https: false }
+        }
+    assert ww.cli.parse_args(["add", "my-lib", "-u", "alice", "--https"])?
+        == ww.cli.Command.Add {
+            repo_name: "my-lib"
+            source: ww.cli.AddSource.Repo { owner: .Some("alice"), https: true }
+        }
+    assert ww.cli.parse_args(["add", "git@github.com:alice/rules-blood.git"])?
+        == ww.cli.Command.Add {
+            repo_name: "rules-blood"
+            source: ww.cli.AddSource.Url { url: "git@github.com:alice/rules-blood.git" }
+        }
+    assert ww.cli.parse_args(["add", "https://github.com/alice/rules-rolldown/"])?
+        == ww.cli.Command.Add {
+            repo_name: "rules-rolldown"
+            source: ww.cli.AddSource.Url { url: "https://github.com/alice/rules-rolldown" }
+        }
+    assert ww.cli.parse_args(["add", "/tmp/repos/shared-lib.git"])?
+        == ww.cli.Command.Add {
+            repo_name: "shared-lib"
+            source: ww.cli.AddSource.Url { url: "/tmp/repos/shared-lib.git" }
+        }
 
-    assert wsu.cli.parse_args(["remove", "pkg"])? == wsu.cli.Command.Remove { repo_name: "pkg", force: false }
-    assert wsu.cli.parse_args(["remove", "pkg", "--force"])? == wsu.cli.Command.Remove { repo_name: "pkg", force: true }
-    assert wsu.cli.parse_args(["remove", "-f", "pkg"])? == wsu.cli.Command.Remove { repo_name: "pkg", force: true }
+    assert ww.cli.parse_args(["remove", "pkg"])? == ww.cli.Command.Remove { repo_name: "pkg", force: false }
+    assert ww.cli.parse_args(["remove", "pkg", "--force"])? == ww.cli.Command.Remove { repo_name: "pkg", force: true }
+    assert ww.cli.parse_args(["remove", "-f", "pkg"])? == ww.cli.Command.Remove { repo_name: "pkg", force: true }
 
-    assert wsu.cli.parse_args(["worktree", "new", "feat"])?
-        == wsu.cli.Command.Worktree {
-            command: wsu.cli.WorktreeCommand.New { name: "feat", path: .None, repos: .None }
+    assert ww.cli.parse_args(["worktree", "new", "feat"])?
+        == ww.cli.Command.Worktree {
+            command: ww.cli.WorktreeCommand.New { name: "feat", path: .None, repos: .None }
         }
-    assert wsu.cli.parse_args(["worktree", "new", "feat", "--path", "/tmp/custom-wt/"])?
-        == wsu.cli.Command.Worktree {
-            command: wsu.cli.WorktreeCommand.New { name: "feat", path: .Some("/tmp/custom-wt"), repos: .None }
+    assert ww.cli.parse_args(["worktree", "new", "feat", "--path", "/tmp/custom-wt/"])?
+        == ww.cli.Command.Worktree {
+            command: ww.cli.WorktreeCommand.New { name: "feat", path: .Some("/tmp/custom-wt"), repos: .None }
         }
-    assert wsu.cli.parse_args(["worktree", "new", "feat", "--repos", "r1, r2/, r1"])?
-        == wsu.cli.Command.Worktree {
-            command: wsu.cli.WorktreeCommand.New { name: "feat", path: .None, repos: .Some(["r1", "r2"]) }
+    assert ww.cli.parse_args(["worktree", "new", "feat", "--repos", "r1, r2/, r1"])?
+        == ww.cli.Command.Worktree {
+            command: ww.cli.WorktreeCommand.New { name: "feat", path: .None, repos: .Some(["r1", "r2"]) }
         }
-    assert wsu.cli.parse_args(["worktree", "new", "feat", "--repos", "r1", "--repos", "r2,r3"])?
-        == wsu.cli.Command.Worktree {
-            command: wsu.cli.WorktreeCommand.New { name: "feat", path: .None, repos: .Some(["r1", "r2", "r3"]) }
+    assert ww.cli.parse_args(["worktree", "new", "feat", "--repos", "r1", "--repos", "r2,r3"])?
+        == ww.cli.Command.Worktree {
+            command: ww.cli.WorktreeCommand.New { name: "feat", path: .None, repos: .Some(["r1", "r2", "r3"]) }
         }
-    assert wsu.cli.parse_args(["worktree", "add", "my-lib/"])?
-        == wsu.cli.Command.Worktree { command: wsu.cli.WorktreeCommand.Add { repo: "my-lib" } }
-    assert wsu.cli.parse_args(["worktree", "list"])?
-        == wsu.cli.Command.Worktree { command: wsu.cli.WorktreeCommand.List }
-    assert wsu.cli.parse_args(["worktree", "remove", "feat"])?
-        == wsu.cli.Command.Worktree { command: wsu.cli.WorktreeCommand.Remove { name: "feat", force: false } }
-    assert wsu.cli.parse_args(["worktree", "remove", "feat", "-f"])?
-        == wsu.cli.Command.Worktree { command: wsu.cli.WorktreeCommand.Remove { name: "feat", force: true } }
-    assert wsu.cli.parse_args(["worktree", "remove", "--force", "feat"])?
-        == wsu.cli.Command.Worktree { command: wsu.cli.WorktreeCommand.Remove { name: "feat", force: true } }
+    assert ww.cli.parse_args(["worktree", "add", "my-lib/"])?
+        == ww.cli.Command.Worktree { command: ww.cli.WorktreeCommand.Add { repo: "my-lib" } }
+    assert ww.cli.parse_args(["worktree", "list"])?
+        == ww.cli.Command.Worktree { command: ww.cli.WorktreeCommand.List }
+    assert ww.cli.parse_args(["worktree", "remove", "feat"])?
+        == ww.cli.Command.Worktree { command: ww.cli.WorktreeCommand.Remove { name: "feat", force: false } }
+    assert ww.cli.parse_args(["worktree", "remove", "feat", "-f"])?
+        == ww.cli.Command.Worktree { command: ww.cli.WorktreeCommand.Remove { name: "feat", force: true } }
+    assert ww.cli.parse_args(["worktree", "remove", "--force", "feat"])?
+        == ww.cli.Command.Worktree { command: ww.cli.WorktreeCommand.Remove { name: "feat", force: true } }
 
     // Derived cli.Command also parses directly via cli.parse.
-    assert cli.parse<wsu.cli.Cli>(["status", "-r", "upstream"])? == wsu.cli.Cli.Status { remote: "upstream" }
-    assert cli.parse<wsu.cli.Cli>(["init", "ws"])? == wsu.cli.Cli.Init { name: "ws", but: false }
-    assert cli.parse<wsu.cli.Cli>(["init", "ws", "--but"])? == wsu.cli.Cli.Init { name: "ws", but: true }
-    assert cli.parse<wsu.cli.Cli>(["worktree", "list"])?
-        == wsu.cli.Cli.Worktree(wsu.cli.WorktreeCli.List)
+    assert cli.parse<ww.cli.Cli>(["status", "-r", "upstream"])? == ww.cli.Cli.Status { remote: "upstream" }
+    assert cli.parse<ww.cli.Cli>(["worktree", "list"])?
+        == ww.cli.Cli.Worktree(ww.cli.WorktreeCli.List)
+    assert cli.parse<ww.cli.Cli>(["gh", "rename", "old-lib", "new-lib"])?
+        == ww.cli.Cli.Gh(ww.cli.GhCli.Rename { old_name: "old-lib", new_name: "new-lib", owner: .None })
+}
+
+test "parse_args_gh_subcommands_parses_options_and_flags" {
+    // Arrange: valid `ww gh` add, remove, and rename invocations.
+    let add_args: Vec<str> = [
+        "gh",
+        "add",
+        "new-lib/",
+        "-u",
+        "alice",
+        "--public",
+        "--https",
+        "--desc",
+        "Sample repo",
+        "--license",
+        "MIT",
+        "--template",
+        "acme/tpl",
+        "--main-branch",
+        "trunk",
+        "--weld",
+    ]
+
+    // Act: parse add, no-template add, remove, and rename commands.
+    let add_cmd = ww.cli.parse_args(add_args)?
+    let no_tpl_cmd = ww.cli.parse_args(["gh", "add", "plain", "--no-template", "--internal", "--ssh"])?
+    let remove_cmd = ww.cli.parse_args(["gh", "remove", "old-lib/", "-u", "alice", "-f", "--yes"])?
+    let rename_cmd = ww.cli.parse_args(["gh", "rename", "old-lib/", "new-lib/", "--owner", "alice"])?
+
+    // Assert: parsed structs match expected normalized values.
+    assert add_cmd == ww.cli.Command.Gh {
+        command: ww.cli.GhCommand.Add {
+            options: ww.cli.GhAddOptions {
+                name: "new-lib"
+                owner: .Some("alice")
+                visibility: .Some("public")
+                protocol: .Some("https")
+                desc: .Some("Sample repo")
+                license: .Some("MIT")
+                template: .Some("acme/tpl")
+                no_template: false
+                main_branch: .Some("trunk")
+                weld: true
+            }
+        }
+    }
+    assert no_tpl_cmd == ww.cli.Command.Gh {
+        command: ww.cli.GhCommand.Add {
+            options: ww.cli.GhAddOptions {
+                name: "plain"
+                owner: .None
+                visibility: .Some("internal")
+                protocol: .Some("ssh")
+                desc: .None
+                license: .None
+                template: .None
+                no_template: true
+                main_branch: .None
+                weld: false
+            }
+        }
+    }
+    assert remove_cmd == ww.cli.Command.Gh {
+        command: ww.cli.GhCommand.Remove { repo: "old-lib", owner: .Some("alice"), force: true, yes: true }
+    }
+    assert rename_cmd == ww.cli.Command.Gh {
+        command: ww.cli.GhCommand.Rename { old_name: "old-lib", new_name: "new-lib", owner: .Some("alice") }
+    }
 }
 
 test "help and version flags work globally and per subcommand" {
@@ -78,13 +217,14 @@ test "help and version flags work globally and per subcommand" {
     assert long_help.code == 0
     assert long_help.kind == cli.UsageKind.Help { level: .Long }
     let root = cli.show(move long_help)
-    assert root.contains("Usage: wsu [COMMAND]")
+    assert root.contains("Usage: ww [COMMAND]")
     assert root.contains("Weld")
     assert root.contains("Legend: A: ahead, B: behind, D: diverged, S: synced, N: new, *: active branch")
     assert !root.contains("Bazel")
     assert !root.contains("create")
     assert !root.contains("delete")
     assert !root.contains("rename")
+    assert root.contains("gh")
     assert !root.contains("Cargo")
     assert !root.contains("pnpm")
     assert !root.contains("gitbutler")
@@ -99,7 +239,7 @@ test "help and version flags work globally and per subcommand" {
 
     let help_status = expect_usage(["help", "status"])
     assert help_status.code == 0
-    assert cli.show(move help_status).contains("Usage: wsu status [OPTIONS]")
+    assert cli.show(move help_status).contains("Usage: ww status [OPTIONS]")
 
     let add_help = expect_usage(["add", "--help"])
     assert add_help.code == 0
@@ -112,7 +252,7 @@ test "help and version flags work globally and per subcommand" {
     let wt_help = expect_usage(["worktree", "--help"])
     assert wt_help.code == 0
     let wt_help_text = cli.show(move wt_help)
-    assert wt_help_text.contains("Usage: wsu worktree <COMMAND>")
+    assert wt_help_text.contains("Usage: ww worktree <COMMAND>")
     assert wt_help_text.contains("new")
     assert wt_help_text.contains("add")
     assert wt_help_text.contains("list")
@@ -127,7 +267,7 @@ test "help and version flags work globally and per subcommand" {
     let v_short = expect_usage(["-V"])
     assert v_short.code == 0
     assert v_short.kind == cli.UsageKind.Version
-    assert cli.show(move v_short) == "wsu 0.1.0\n"
+    assert cli.show(move v_short) == "ww 0.1.0\n"
 
     let v_long = expect_usage(["--version"])
     assert v_long.code == 0
@@ -137,14 +277,31 @@ test "help and version flags work globally and per subcommand" {
 test "invalid arguments produce Usage error" {
     let cases: Vec<Vec<str>> = [
         ["unknown"]
-        ["add", "pkg"]
         ["remove"]
         ["create", "pkg", "-u", "alice"]
         ["status", "--remote"]
         ["help", "nonexistent"]
         ["init", "ws", "--remote"]
         ["init", "ws", "--user", "alice"]
+        ["init", "ws", "--visibility", "secret"]
+        ["init", "ws", "--protocol", "ftp"]
+        ["init", "ws", "--main-branch", ""]
+        ["init", "ws", "--ws-branch", ""]
         ["add", "pkg", "-u", "alice", "--but"]
+        ["add", "a/b"]
+        ["add", "pkg", "-u", ""]
+        ["add", "pkg", "-u", "   "]
+        ["gh"]
+        ["gh", "unknown"]
+        ["gh", "add"]
+        ["gh", "add", "a/b"]
+        ["gh", "add", "app", "--private", "--public"]
+        ["gh", "add", "app", "--https", "--ssh"]
+        ["gh", "add", "app", "--template", "tpl", "--no-template"]
+        ["gh", "remove"]
+        ["gh", "remove", "a/b"]
+        ["gh", "rename", "only-old"]
+        ["gh", "rename", "old", "a/b"]
     ]
     for args in cases {
         let u = expect_usage(args)
@@ -158,12 +315,12 @@ test "invalid arguments produce Usage error" {
 }
 
 test "directory arguments completed by the shell lose their trailing slash" {
-    assert wsu.cli.parse_args(["remove", "rules-blood/"])? == wsu.cli.Command.Remove { repo_name: "rules-blood", force: false }
+    assert ww.cli.parse_args(["remove", "rules-blood/"])? == ww.cli.Command.Remove { repo_name: "rules-blood", force: false }
     assert expect_usage(["remove", ""]).code == 2
 }
 
 test "arguments after a double dash are never options" {
-    assert wsu.cli.parse_args(["remove", "--", "-h"])? == wsu.cli.Command.Remove { repo_name: "-h", force: false }
+    assert ww.cli.parse_args(["remove", "--", "-h"])? == ww.cli.Command.Remove { repo_name: "-h", force: false }
 }
 
 test "rendered CLI help output matches goldens" {
@@ -174,6 +331,7 @@ test "rendered CLI help output matches goldens" {
         golden.assert_golden("golden", "status_help.golden", cli.show(expect_usage(["status", "--help"])))
         golden.assert_golden("golden", "init_help.golden", cli.show(expect_usage(["init", "--help"])))
         golden.assert_golden("golden", "worktree_help.golden", cli.show(expect_usage(["worktree", "--help"])))
+        golden.assert_golden("golden", "gh_help.golden", cli.show(expect_usage(["gh", "--help"])))
     }
 }
 

@@ -1,6 +1,6 @@
 Remove a repository from workspace
 
-Usage: wsu remove [OPTIONS] <REPO_NAME>
+Usage: ww remove [OPTIONS] <REPO_NAME>
 
 Arguments:
   <REPO_NAME>  Repository name to remove from workspace

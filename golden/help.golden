@@ -1,6 +1,6 @@
 Workspace utilities for managing Git repositories in Weld workspaces
 
-Usage: wsu [COMMAND]
+Usage: ww [COMMAND]
 
 Commands:
   add       Clone an existing repository and update workspace
@@ -8,6 +8,7 @@ Commands:
   status    Show status of all git repos in workspace
   init      Initialize a new local workspace
   worktree  Manage multi-repo workspace worktrees
+  gh        Manage GitHub repositories in this workspace
   help      Print this message or the help of the given subcommand(s)
 
 Options:

@@ -1,0 +1,11 @@
+Manage GitHub repositories in this workspace
+
+Usage: ww gh <COMMAND>
+
+Commands:
+  add     Create a new GitHub repository, clone it into this workspace, and optionally wire WELD
+  remove  Delete a repository from GitHub and remove it from this workspace
+  rename  Rename a repository on GitHub, rename its local directory, and update WELD
+
+Options:
+  -h, --help  Print help

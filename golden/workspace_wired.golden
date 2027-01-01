@@ -1,7 +1,7 @@
-# Weld workspace overrides managed by wsu.
-# wsu:local:aadhyaa_learning
+# Weld workspace overrides managed by ww.
+# ww:local:aadhyaa_learning
 local_repo(name = "aadhyaa_learning", path = "aadhyaa-learning")
-# wsu:local:rules_blood
+# ww:local:rules_blood
 local_repo(name = "rules_blood", path = "rules-blood")
-# wsu:local:rules_rolldown
+# ww:local:rules_rolldown
 local_repo(name = "rules_rolldown", path = "rules-rolldown")

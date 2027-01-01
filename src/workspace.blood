@@ -1,22 +1,46 @@
-namespace wsu.workspace
+namespace ww.workspace
 
-/// Filename marking the root of a `wsu` workspace directory.
-pub const MARKER_FILE: str = ".wsu.toml"
+/// Filename marking the root of a `ww` workspace directory.
+pub const MARKER_FILE: str = "weld-workspace.toml"
 
-/// A linked workspace worktree recorded under `[worktrees]` in a primary workspace's `.wsu.toml`.
+/// A linked workspace worktree recorded under `[worktrees]` in a primary workspace's `weld-workspace.toml`.
 @derive(Eq, Show)
 pub struct WorktreeEntry {
     pub name: str
     pub path: str
 }
 
-/// Workspace metadata stored in `.wsu.toml` at the workspace root.
+/// Optional GitHub defaults stored under `[gh]` in `weld-workspace.toml`.
+@derive(Eq, Show)
+pub struct GhConfig {
+    pub owner: Option<str> = .None
+    pub visibility: Option<str> = .None
+    pub protocol: Option<str> = .None
+    pub license: Option<str> = .None
+    pub template: Option<str> = .None
+    pub host: Option<str> = .None
+}
+
+/// Returns true when no `[gh]` setting is populated.
+pub fn is_empty_gh(gh: GhConfig) -> bool {
+    !has_text(gh.owner)
+        && !has_text(gh.visibility)
+        && !has_text(gh.protocol)
+        && !has_text(gh.license)
+        && !has_text(gh.template)
+        && !has_text(gh.host)
+}
+
+/// Workspace metadata stored in `weld-workspace.toml` at the workspace root.
 /// Primary workspaces record linked worktrees in `worktrees`; linked worktrees record `parent` and `worktree`.
 @derive(Eq, Show)
 pub struct WorkspaceConfig {
     pub vcs: str = "git"
+    pub main_branch: Option<str> = .None
+    pub ws_branch: Option<str> = .None
     pub parent: Option<str> = .None
     pub worktree: Option<str> = .None
+    pub gh: GhConfig = GhConfig {}
     pub worktrees: Vec<WorktreeEntry> = []
 }
 
@@ -25,16 +49,24 @@ pub fn is_worktree(config: WorkspaceConfig) -> bool {
     config.parent is .Some(_)
 }
 
-/// Formats `config` as a minimal human-readable `.wsu.toml` file.
-/// Produces exact `"vcs = \"...\"\n"` output when optional worktree fields and registry entries are empty.
+/// Formats `config` as a minimal human-readable `weld-workspace.toml` file.
+/// Produces exact `"vcs = \"...\"\n"` output when optional fields and sections are empty.
 pub fn format_config(config: WorkspaceConfig) -> str {
     let out = std.text.Builder.new()
     out.push_line("vcs = ${format_toml_str(config.vcs)}")
-    if config.parent is .Some(parent) && !parent.is_empty() {
-        out.push_line("parent = ${format_toml_str(parent)}")
-    }
-    if config.worktree is .Some(name) && !name.is_empty() {
-        out.push_line("worktree = ${format_toml_str(name)}")
+    push_optional_toml_field(mut out, "main_branch", config.main_branch)
+    push_optional_toml_field(mut out, "ws_branch", config.ws_branch)
+    push_optional_toml_field(mut out, "parent", config.parent)
+    push_optional_toml_field(mut out, "worktree", config.worktree)
+    if !is_empty_gh(config.gh) {
+        out.push_line("")
+        out.push_line("[gh]")
+        push_optional_toml_field(mut out, "owner", config.gh.owner)
+        push_optional_toml_field(mut out, "visibility", config.gh.visibility)
+        push_optional_toml_field(mut out, "protocol", config.gh.protocol)
+        push_optional_toml_field(mut out, "license", config.gh.license)
+        push_optional_toml_field(mut out, "template", config.gh.template)
+        push_optional_toml_field(mut out, "host", config.gh.host)
     }
     if !config.worktrees.is_empty() {
         let sorted: Vec<WorktreeEntry> = []
@@ -51,18 +83,32 @@ pub fn format_config(config: WorkspaceConfig) -> str {
     out.finish()
 }
 
+priv fn has_text(value: Option<str>) -> bool {
+    value is .Some(text) && !text.is_empty()
+}
+
+priv fn push_optional_toml_field(mut out: std.text.Builder, key: str, value: Option<str>) {
+    if value is .Some(text) && !text.is_empty() {
+        out.push_line("$key = ${format_toml_str(text)}")
+    }
+}
+
 @derive(Copy, Eq)
 priv enum ConfigSection {
     Root
+    Gh
     Worktrees
     Other
 }
 
-/// Parses `.wsu.toml` content into a `WorkspaceConfig`, defaulting `vcs` to `"git"` when omitted.
+/// Parses `weld-workspace.toml` content into a `WorkspaceConfig`, defaulting `vcs` to `"git"` when omitted.
 pub fn parse_config(content: str) -> WorkspaceConfig {
     let vcs = "git"
+    let main_branch: Option<str> = .None
+    let ws_branch: Option<str> = .None
     let parent: Option<str> = .None
     let worktree: Option<str> = .None
+    let gh = GhConfig {}
     let worktrees: Vec<WorktreeEntry> = []
     let section = ConfigSection.Root
     for raw_line in content.lines() {
@@ -72,41 +118,50 @@ pub fn parse_config(content: str) -> WorkspaceConfig {
         }
         if line.starts_with("[") && line.ends_with("]") && !line.starts_with("[[") {
             let header = line[1..(line.len() - 1)].trim()
-            section = if header == "worktrees" { ConfigSection.Worktrees } else { ConfigSection.Other }
+            section = match header {
+                "gh" => ConfigSection.Gh
+                "worktrees" => ConfigSection.Worktrees
+                _ => ConfigSection.Other
+            }
             continue
         }
         let .Some(eq) = find_unquoted_byte(line, '=') else {
             continue
         }
+        if section == ConfigSection.Other {
+            continue
+        }
         let raw_key = line[0..eq].trim()
         let raw_val = line[(eq + 1)..line.len()].trim()
+        let key = (unquote_toml_str(raw_key) ?? raw_key.clone()).trim()
+        let value = (unquote_toml_str(raw_val) ?? raw_val.clone()).trim()
+        if key.is_empty() || value.is_empty() {
+            continue
+        }
         match section {
-            .Root => {
-                let key = (unquote_toml_str(raw_key) ?? raw_key.clone()).trim()
-                let value = (unquote_toml_str(raw_val) ?? raw_val.clone()).trim()
-                if value.is_empty() {
-                    continue
-                }
-                match key {
-                    "vcs" => vcs = move value
-                    "parent" => parent = .Some(move value)
-                    "worktree" => worktree = .Some(move value)
-                    _ => ()
-                }
+            .Root => match key {
+                "vcs" => vcs = move value
+                "main_branch" => main_branch = .Some(move value)
+                "ws_branch" => ws_branch = .Some(move value)
+                "parent" => parent = .Some(move value)
+                "worktree" => worktree = .Some(move value)
+                _ => ()
             }
-            .Worktrees => {
-                let name = (unquote_toml_str(raw_key) ?? raw_key.clone()).trim()
-                let path = (unquote_toml_str(raw_val) ?? raw_val.clone()).trim()
-                if name.is_empty() || path.is_empty() {
-                    continue
-                }
-                upsert_worktree_entry(mut worktrees, move name, move path)
+            .Gh => match key {
+                "owner" => gh.owner = .Some(move value)
+                "visibility" => gh.visibility = .Some(move value)
+                "protocol" => gh.protocol = .Some(move value)
+                "license" => gh.license = .Some(move value)
+                "template" => gh.template = .Some(move value)
+                "host" => gh.host = .Some(move value)
+                _ => ()
             }
+            .Worktrees => upsert_worktree_entry(mut worktrees, move key, move value)
             .Other => ()
         }
     }
     worktrees.sort_by({ a, b => std.text.cmp(a.name, b.name) })
-    WorkspaceConfig { vcs, parent, worktree, worktrees }
+    WorkspaceConfig { vcs, main_branch, ws_branch, parent, worktree, gh, worktrees }
 }
 
 priv fn upsert_worktree_entry(mut worktrees: Vec<WorktreeEntry>, move name: str, move path: str) {
@@ -119,17 +174,17 @@ priv fn upsert_worktree_entry(mut worktrees: Vec<WorktreeEntry>, move name: str,
     worktrees.push(WorktreeEntry { name, path })
 }
 
-/// Reads and parses `<root>/.wsu.toml`.
-pub fn read_config(root: str) -> WorkspaceConfig needs { std.sys.Fs } fails { wsu.error.WsuError } {
+/// Reads and parses `<root>/weld-workspace.toml`.
+pub fn read_config(root: str) -> WorkspaceConfig needs { std.sys.Fs } fails { ww.error.WwError } {
     parse_config(read_text(std.path.join(root, MARKER_FILE))?)
 }
 
-/// Writes `config` to `<root>/.wsu.toml`.
-pub fn write_config(root: str, config: WorkspaceConfig) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+/// Writes `config` to `<root>/weld-workspace.toml`.
+pub fn write_config(root: str, config: WorkspaceConfig) needs { std.sys.Fs } fails { ww.error.WwError } {
     write_text(std.path.join(root, MARKER_FILE), format_config(config))?
 }
 
-/// Walks upward from `start_dir` (or the current directory when empty) to find the nearest ancestor containing `.wsu.toml`.
+/// Walks upward from `start_dir` (or the current directory when empty) to find the nearest ancestor containing `weld-workspace.toml`.
 pub fn find_workspace_root(start_dir: str) -> Option<str> needs { std.sys.Fs } {
     let base = if start_dir.is_empty() { "." } else { start_dir }
     let dir = (try std.sys.Fs.resolve(base)).ok() ?? return .None
@@ -153,24 +208,28 @@ pub fn find_workspace_root(start_dir: str) -> Option<str> needs { std.sys.Fs } {
 
 /// Lists sorted names of immediate non-hidden child directories of `root` that contain a `.git` entry.
 /// Matching any `.git` entry handles both standalone clones (`.git/` directory) and linked worktrees (`.git` file).
-pub fn list_child_git_repos(root: str) -> Vec<str> needs { std.sys.Fs } fails { wsu.error.WsuError } {
+pub fn list_child_git_repos(root: str) -> Vec<str> needs { std.sys.Fs } fails { ww.error.WwError } {
     let entries = try {
         std.sys.Fs.list(root)?
     } catch {
-        e => fail wsu.error.from_io("failed to list workspace directory '$root'", e)
+        e => fail ww.error.from_io("failed to list workspace directory '$root'", e)
     }
     let repos: Vec<str> = []
     for entry in entries {
         if entry.kind != std.sys.FileKind.Dir || entry.name.starts_with(".") {
             continue
         }
-        let git_entry = std.path.join(std.path.join(root, entry.name), ".git")
-        if path_exists(git_entry) {
+        if is_git_repo(std.path.join(root, entry.name)) {
             repos.push(entry.name.clone())
         }
     }
     repos.sort_by({ a, b => std.text.cmp(a, b) })
     repos
+}
+
+/// Returns true when `dir` contains a `.git` entry (directory or linked-worktree file).
+pub fn is_git_repo(dir: str) -> bool needs { std.sys.Fs } {
+    path_exists(std.path.join(dir, ".git"))
 }
 
 /// Returns true when `path` exists.
@@ -179,63 +238,131 @@ pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Reads a UTF-8 text file.
-pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { ww.error.WwError } {
     try {
         std.sys.Fs.read_text(path)?
     } catch {
-        std.sys.IoError { kind, .. } => fail wsu.error.msg("failed to read '$path': ${kind.message()}")
-        std.Malformed { .. } => fail wsu.error.msg("invalid UTF-8 in '$path'")
+        std.sys.IoError { kind, .. } => fail ww.error.msg("failed to read '$path': ${kind.message()}")
+        std.Malformed { .. } => fail ww.error.msg("invalid UTF-8 in '$path'")
     }
 }
 
 /// Reads a UTF-8 text file, or returns "" when it does not exist.
-pub fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+pub fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } fails { ww.error.WwError } {
     if path_exists(path) { read_text(path)? } else { "" }
 }
 
 /// Replaces the contents of a text file.
-pub fn write_text(path: str, text: str) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+pub fn write_text(path: str, text: str) needs { std.sys.Fs } fails { ww.error.WwError } {
     try {
         std.sys.write_text(path, text)?
     } catch {
-        e => fail wsu.error.from_io("failed to write '$path'", e)
+        e => fail ww.error.from_io("failed to write '$path'", e)
     }
 }
 
 /// Creates one directory, whose parent must exist.
-pub fn create_dir(path: str) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+pub fn create_dir(path: str) needs { std.sys.Fs } fails { ww.error.WwError } {
     try {
         std.sys.Fs.create_dir(path)?
     } catch {
-        e => fail wsu.error.from_io("failed to create directory '$path'", e)
+        e => fail ww.error.from_io("failed to create directory '$path'", e)
     }
 }
 
 /// Creates `path` and any missing parent directories.
-pub fn make_dir_all(path: str) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+pub fn make_dir_all(path: str) needs { std.sys.Fs } fails { ww.error.WwError } {
     try {
         std.sys.Fs.make_dir_all(path)?
     } catch {
-        e => fail wsu.error.from_io("failed to create directory '$path'", e)
+        e => fail ww.error.from_io("failed to create directory '$path'", e)
     }
 }
 
 /// Resolves `path` to its canonical absolute path (following symlinks).
-pub fn resolve_path(path: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+pub fn resolve_path(path: str) -> str needs { std.sys.Fs } fails { ww.error.WwError } {
     try {
         std.sys.Fs.resolve(path)?
     } catch {
-        e => fail wsu.error.from_io("failed to resolve path '$path'", e)
+        e => fail ww.error.from_io("failed to resolve path '$path'", e)
     }
 }
 
 /// Recursively removes a directory tree at `path`.
-pub fn remove_tree(path: str) needs { std.sys.Fs } fails { wsu.error.WsuError } {
+pub fn remove_tree(path: str) needs { std.sys.Fs } fails { ww.error.WwError } {
     try {
         std.sys.Fs.remove_tree(path)?
     } catch {
-        e => fail wsu.error.from_io("failed to remove '$path'", e)
+        e => fail ww.error.from_io("failed to remove '$path'", e)
     }
+}
+
+/// Strips trailing `/` bytes from `value`.
+pub fn strip_trailing_slashes(value: str) -> str {
+    value[0..std.text.rskip_bytes(value, value.len(), { b => b == '/' })].clone()
+}
+
+/// Returns true when `value` contains any ASCII whitespace byte (` `, `\t`, `\n`, `\r`).
+pub fn has_ascii_whitespace(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves `path` via `Fs.resolve` when it exists, or resolves the nearest existing ancestor and re-joins remaining segments.
+/// Keeps symlink-canonical paths consistent even when the leaf directory has not yet been created or was already removed.
+pub fn resolve_existing_or_ancestor(path: str) -> str needs { std.sys.Fs } {
+    let normalized = std.path.normalize(path)
+    if (try std.sys.Fs.resolve(normalized)) is .Ok(resolved) {
+        return resolved
+    }
+    let tail: Vec<str> = []
+    let cursor = normalized.clone()
+    while !std.path.is_root(cursor) {
+        let .Ok(leaf) = (try std.path.file_name(cursor)) else {
+            break
+        }
+        let .Ok(parent) = (try std.path.parent(cursor)) else {
+            break
+        }
+        if parent.is_empty() || parent == cursor {
+            break
+        }
+        tail.push(move leaf)
+        cursor = move parent
+        if (try std.sys.Fs.resolve(cursor)) is .Ok(resolved) {
+            let joined = resolved
+            let i = tail.len()
+            while i > 0 {
+                i -= 1
+                joined = std.path.join(joined, tail[i])
+            }
+            return std.path.normalize(joined)
+        }
+    }
+    normalized
+}
+
+/// Returns true when `candidate` is identical to `dir` or located underneath `dir`.
+pub fn is_same_or_descendant(candidate: str, dir: str) -> bool {
+    let norm_c = trim_path_slash(std.path.normalize(candidate))
+    let norm_d = trim_path_slash(std.path.normalize(dir))
+    if norm_c == norm_d {
+        return true
+    }
+    if norm_d == "/" {
+        return norm_c.starts_with("/")
+    }
+    norm_c.starts_with("$norm_d/")
+}
+
+priv fn trim_path_slash(path: str) -> str {
+    let stripped = strip_trailing_slashes(path)
+    if stripped.is_empty() && path.starts_with("/") { "/" } else { stripped }
 }
 
 /// Normalizes a relative workspace path by trimming whitespace, leading `./`, and trailing `/`.
@@ -245,8 +372,7 @@ pub fn normalize_rel_path(path: str) -> str {
     while trimmed[start..trimmed.len()].starts_with("./") {
         start += 2
     }
-    let end = std.text.rskip_bytes(trimmed, trimmed.len(), { b => b == '/' })
-    if start < end { trimmed[start..end].clone() } else { "" }
+    strip_trailing_slashes(trimmed[start..trimmed.len()].clone())
 }
 
 /// Lowercases `raw`, replaces characters other than letters, digits and `punctuation` with `_`, and trims it to

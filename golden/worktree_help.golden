@@ -1,6 +1,6 @@
 Manage multi-repo workspace worktrees
 
-Usage: wsu worktree <COMMAND>
+Usage: ww worktree <COMMAND>
 
 Commands:
   new     Set up a linked multi-repo workspace worktree

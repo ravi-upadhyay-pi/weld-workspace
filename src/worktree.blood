@@ -1,46 +1,48 @@
-namespace wsu.worktree
+namespace ww.worktree
 
-/// Dispatches `wsu worktree` subcommands (`new`, `add`, `list`, `remove`).
+/// Dispatches `ww worktree` subcommands (`new`, `add`, `list`, `remove`).
 pub fn execute(
-    exec: wsu.process.ExecEnv,
-    command: wsu.cli.WorktreeCommand,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
+    exec: ww.process.ExecEnv,
+    command: ww.cli.WorktreeCommand,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
     match command {
         .New { name, path, repos } => new_worktree(exec, name, path, repos)?
         .Add { repo } => add_repo(exec, repo)?
-        .List => wsu.ops.write_stdout(list_text(exec)?)?
+        .List => ww.ops.write_stdout(list_text(exec)?)?
         .Remove { name, force } => remove_worktree(exec, name, force)?
     }
 }
 
-/// Creates a new linked multi-repo Weld workspace worktree from a primary `wsu` workspace.
+/// Creates a new linked multi-repo Weld workspace worktree from a primary `ww` workspace.
 /// Materializes real linked Git worktrees detached at each repo's default remote branch (or `HEAD`),
-/// wires Weld repos into `<wt_dir>/WELD`, and records the worktree in the primary `.wsu.toml`.
+/// wires Weld repos into `<wt_dir>/WELD`, and records the worktree in the primary `weld-workspace.toml`.
 priv fn new_worktree(
-    exec: wsu.process.ExecEnv,
+    exec: ww.process.ExecEnv,
     name: str,
     custom_path: Option<str>,
     requested_repos: Option<Vec<str>>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
-    let primary = wsu.ops.workspace_of(exec)?
-    let primary_cfg = wsu.workspace.read_config(primary.cwd)?
-    if wsu.workspace.is_worktree(primary_cfg) {
-        fail wsu.error.msg("This command must be run inside a primary wsu workspace, not inside a worktree.")
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
+    let (primary, primary_cfg) = ww.ops.workspace_with_config(exec)?
+    if ww.workspace.is_worktree(primary_cfg) {
+        fail ww.error.msg("This command must be run inside a primary ww workspace, not inside a worktree.")
     }
     let target_dir = validate_new_worktree_target(exec, primary.cwd, primary_cfg, name, custom_path)?
     let selected_repos = resolve_selected_repos(primary.cwd, requested_repos)?
-    let base_refs = resolve_base_refs(primary, selected_repos)?
-    wsu.ops.info_line("Creating worktree '$name' at '$target_dir'...")?
+    let base_refs = resolve_base_refs(primary, selected_repos, primary_cfg.main_branch)?
+    ww.ops.info_line("Creating worktree '$name' at '$target_dir'...")?
     let abs_wt = create_worktree_dir(target_dir)?
     // Roll back any partially created worktrees and directory if an attach or Weld wiring step fails.
     let attached: Vec<str> = []
     try {
         scaffold_worktree_files(
             abs_wt,
-            wsu.workspace.WorkspaceConfig {
+            ww.workspace.WorkspaceConfig {
                 vcs: primary_cfg.vcs.clone()
+                main_branch: primary_cfg.main_branch.clone()
+                ws_branch: primary_cfg.ws_branch.clone()
                 parent: .Some(primary.cwd.clone())
                 worktree: .Some(name.clone())
+                gh: primary_cfg.gh.clone()
             },
         )?
         for i in 0..selected_repos.len() {
@@ -52,6 +54,8 @@ priv fn new_worktree(
                     wt_root: abs_wt.clone()
                     repo_name: repo.clone()
                     base_ref: base_refs[i].clone()
+                    main_branch: primary_cfg.main_branch.clone()
+                    ws_branch: primary_cfg.ws_branch.clone()
                 },
             )?
             attached.push(move repo)
@@ -62,34 +66,34 @@ priv fn new_worktree(
             fail err
         }
     }
-    primary_cfg.worktrees.push(wsu.workspace.WorktreeEntry {
+    primary_cfg.worktrees.push(ww.workspace.WorktreeEntry {
         name: name.clone()
         path: move abs_wt
     })
-    wsu.workspace.write_config(primary.cwd, primary_cfg)?
-    wsu.ops.info_line("Success.")?
+    ww.workspace.write_config(primary.cwd, primary_cfg)?
+    ww.ops.info_line("Success.")?
 }
 
 /// Validates worktree name uniqueness and target directory availability, returning the resolved target path.
 priv fn validate_new_worktree_target(
-    exec: wsu.process.ExecEnv,
+    exec: ww.process.ExecEnv,
     primary_root: str,
-    primary_cfg: wsu.workspace.WorkspaceConfig,
+    primary_cfg: ww.workspace.WorkspaceConfig,
     name: str,
     custom_path: Option<str>,
-) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+) -> str needs { std.sys.Fs } fails { ww.error.WwError } {
     for existing in primary_cfg.worktrees {
         if existing.name == name {
-            fail wsu.error.msg("Worktree '$name' already exists at '${existing.path}'.")
+            fail ww.error.msg("Worktree '$name' already exists at '${existing.path}'.")
         }
     }
     let target_dir = resolve_new_worktree_path(exec, primary_root, name, custom_path)?
-    if wsu.workspace.path_exists(target_dir) {
-        fail wsu.error.msg("Target directory '$target_dir' already exists.")
+    if ww.workspace.path_exists(target_dir) {
+        fail ww.error.msg("Target directory '$target_dir' already exists.")
     }
     for existing in primary_cfg.worktrees {
         if paths_equal(existing.path, target_dir) {
-            fail wsu.error.msg("Target directory '$target_dir' is already registered as worktree '${existing.name}'.")
+            fail ww.error.msg("Target directory '$target_dir' is already registered as worktree '${existing.name}'.")
         }
     }
     target_dir
@@ -97,57 +101,57 @@ priv fn validate_new_worktree_target(
 
 /// Resolves each selected repo's base ref up front so invalid or empty repos fail before creating directories.
 priv fn resolve_base_refs(
-    primary: wsu.process.ExecEnv,
+    primary: ww.process.ExecEnv,
     repos: Vec<str>,
-) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    main_branch: Option<str>,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
     let base_refs: Vec<str> = []
     for repo in repos {
-        base_refs.push(wsu.git.resolve_worktree_base_ref(primary.with_cwd(primary.path(repo)), repo)?)
+        base_refs.push(ww.git.resolve_worktree_base_ref(primary.with_cwd(primary.path(repo)), repo, main_branch)?)
     }
     base_refs
 }
 
 /// Creates missing parent directories plus `target_dir` and returns its canonical path.
-priv fn create_worktree_dir(target_dir: str) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+priv fn create_worktree_dir(target_dir: str) -> str needs { std.sys.Fs } fails { ww.error.WwError } {
     if (try std.path.parent(target_dir)) is .Ok(parent_dir) {
-        if !parent_dir.is_empty() && !wsu.workspace.path_exists(parent_dir) {
-            wsu.workspace.make_dir_all(parent_dir)?
+        if !parent_dir.is_empty() && !ww.workspace.path_exists(parent_dir) {
+            ww.workspace.make_dir_all(parent_dir)?
         }
     }
-    wsu.workspace.create_dir(target_dir)?
-    wsu.workspace.resolve_path(target_dir)?
+    ww.workspace.create_dir(target_dir)?
+    ww.workspace.resolve_path(target_dir)?
 }
 
-/// Writes `.wsu.toml` and starter `WELD` inside a new worktree directory.
+/// Writes `weld-workspace.toml` and starter `WELD` inside a new worktree directory.
 priv fn scaffold_worktree_files(
     abs_wt: str,
-    config: wsu.workspace.WorkspaceConfig,
-) needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    wsu.workspace.write_config(abs_wt, config)?
-    wsu.workspace.write_text(std.path.join(abs_wt, "WELD"), wsu.weld.starter_manifest())?
+    config: ww.workspace.WorkspaceConfig,
+) needs { std.sys.Fs } fails { ww.error.WwError } {
+    ww.workspace.write_config(abs_wt, config)?
+    ww.workspace.write_text(std.path.join(abs_wt, "WELD"), ww.weld.starter_manifest())?
 }
 
 /// Attaches another repository from the primary workspace into an existing linked workspace worktree.
 priv fn add_repo(
-    exec: wsu.process.ExecEnv,
+    exec: ww.process.ExecEnv,
     repo_name: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
-    let wt_ws = wsu.ops.workspace_of(exec)?
-    let wt_cfg = wsu.workspace.read_config(wt_ws.cwd)?
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
+    let (wt_ws, wt_cfg) = ww.ops.workspace_with_config(exec)?
     let .Some(primary_root) = wt_cfg.parent else {
-        fail wsu.error.msg("This command must be run inside a wsu worktree workspace (no 'parent' configured in .wsu.toml).")
+        fail ww.error.msg("This command must be run inside a ww worktree workspace (no 'parent' configured in weld-workspace.toml).")
     }
-    if !wsu.workspace.path_exists(std.path.join(primary_root, wsu.workspace.MARKER_FILE)) {
-        fail wsu.error.msg("Primary workspace '$primary_root' not found (missing .wsu.toml).")
+    if !ww.workspace.path_exists(std.path.join(primary_root, ww.workspace.MARKER_FILE)) {
+        fail ww.error.msg("Primary workspace '$primary_root' not found (missing weld-workspace.toml).")
     }
     let primary_repo = std.path.join(primary_root, repo_name)
-    if !wsu.workspace.path_exists(std.path.join(primary_repo, ".git")) {
-        fail wsu.error.msg("Repository '$repo_name' not found in primary workspace '$primary_root'.")
+    if !ww.workspace.is_git_repo(primary_repo) {
+        fail ww.error.msg("Repository '$repo_name' not found in primary workspace '$primary_root'.")
     }
-    if wsu.workspace.path_exists(wt_ws.path(repo_name)) {
-        fail wsu.error.msg("Repository '$repo_name' is already attached in this worktree.")
+    if ww.workspace.path_exists(wt_ws.path(repo_name)) {
+        fail ww.error.msg("Repository '$repo_name' is already attached in this worktree.")
     }
-    let base_ref = wsu.git.resolve_worktree_base_ref(wt_ws.with_cwd(primary_repo), repo_name)?
+    let base_ref = ww.git.resolve_worktree_base_ref(wt_ws.with_cwd(primary_repo), repo_name, wt_cfg.main_branch)?
     attach_repo_worktree(
         wt_ws,
         AttachRepoRequest {
@@ -155,9 +159,11 @@ priv fn add_repo(
             wt_root: wt_ws.cwd.clone()
             repo_name: repo_name.clone()
             base_ref: move base_ref
+            main_branch: wt_cfg.main_branch.clone()
+            ws_branch: wt_cfg.ws_branch.clone()
         },
     )?
-    wsu.ops.info_line("Success.")?
+    ww.ops.info_line("Success.")?
 }
 
 /// Parameters for attaching a single primary workspace repository into a linked workspace worktree.
@@ -166,28 +172,37 @@ priv struct AttachRepoRequest {
     wt_root: str
     repo_name: str
     base_ref: str
+    main_branch: Option<str>
+    ws_branch: Option<str>
 }
 
-/// Shared per-repo attach helper used by both `wsu worktree new` and `wsu worktree add`.
-/// Runs `git -C <primary>/<repo> worktree add --detach <wt_dir>/<repo> <base_ref>` and wires `WELD`.
+/// Shared per-repo attach helper used by both `ww worktree new` and `ww worktree add`.
+/// Runs `git -C <primary>/<repo> worktree add --detach <wt_dir>/<repo> <base_ref>`, checks out `ws_branch` when configured and free, and wires `WELD`.
 priv fn attach_repo_worktree(
-    exec: wsu.process.ExecEnv,
+    exec: ww.process.ExecEnv,
     req: AttachRepoRequest,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
     let primary_repo = std.path.join(req.primary_root, req.repo_name)
     let target_repo = std.path.join(req.wt_root, req.repo_name)
-    wsu.ops.info_line("Attaching '${req.repo_name}' at ${req.base_ref}...")?
-    let _ = wsu.process.run(
+    ww.ops.info_line("Attaching '${req.repo_name}' at ${req.base_ref}...")?
+    let _ = ww.process.run(
         exec,
         "git",
         ["-C", primary_repo.clone(), "worktree", "add", "--detach", target_repo.clone(), req.base_ref.clone()],
     )?
     try {
-        wsu.ops.wire(exec, req.wt_root, req.repo_name)?
+        if req.ws_branch is .Some(ws_branch) && !ws_branch.is_empty() {
+            if ww.git.is_branch_checked_out(exec.with_cwd(primary_repo), ws_branch) {
+                ww.ops.info_line("Note: '$ws_branch' is already checked out in another worktree; leaving '${req.repo_name}' detached at ${req.base_ref}.")?
+            } else if ww.git.checkout_ws_branch(exec.with_cwd(target_repo), ws_branch, req.main_branch)? {
+                ww.ops.info_line("Checked out branch '$ws_branch' in '${req.repo_name}'.")?
+            }
+        }
+        ww.ops.wire(exec, req.wt_root, req.repo_name)?
     } catch {
         err => {
-            let _ = wsu.process.try_run(exec, "git", ["-C", primary_repo.clone(), "worktree", "remove", "--force", target_repo])
-            let _ = wsu.process.try_run(exec, "git", ["-C", primary_repo, "worktree", "prune"])
+            let _ = ww.process.try_run(exec, "git", ["-C", primary_repo.clone(), "worktree", "remove", "--force", target_repo])
+            let _ = ww.process.try_run(exec, "git", ["-C", primary_repo, "worktree", "prune"])
             fail err
         }
     }
@@ -203,8 +218,8 @@ priv struct WorktreeRow {
 
 /// Renders the formatted worktree listing for the primary workspace (callable from primary or any worktree).
 pub fn list_text(
-    exec: wsu.process.ExecEnv,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+    exec: ww.process.ExecEnv,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
     let (primary_root, primary_cfg) = resolve_primary_workspace(exec)?
     let _ = primary_root
     if primary_cfg.worktrees.is_empty() {
@@ -216,7 +231,7 @@ pub fn list_text(
     for entry in primary_cfg.worktrees {
         name_width = std.num.max(name_width, entry.name.len())
         path_width = std.num.max(path_width, entry.path.len())
-        if !wsu.workspace.path_exists(entry.path) {
+        if !ww.workspace.path_exists(entry.path) {
             rows.push(WorktreeRow {
                 name: entry.name.clone()
                 path: entry.path.clone()
@@ -224,10 +239,10 @@ pub fn list_text(
             })
             continue
         }
-        let repos = wsu.workspace.list_child_git_repos(entry.path)?
+        let repos = ww.workspace.list_child_git_repos(entry.path)?
         let details: Vec<str> = []
         for repo in repos {
-            let summary = wsu.git.head_summary(exec.with_cwd(std.path.join(entry.path, repo)))
+            let summary = ww.git.head_summary(exec.with_cwd(std.path.join(entry.path, repo)))
             details.push("$repo: $summary")
         }
         rows.push(WorktreeRow {
@@ -257,12 +272,12 @@ pub fn list_text(
 }
 
 /// Removes a registered workspace worktree after safety checks,
-/// detaching all linked Git worktrees, deleting the directory, and updating `.wsu.toml`.
+/// detaching all linked Git worktrees, deleting the directory, and updating `weld-workspace.toml`.
 priv fn remove_worktree(
-    exec: wsu.process.ExecEnv,
+    exec: ww.process.ExecEnv,
     name: str,
     force: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { wsu.error.WsuError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
     let (primary_root, primary_cfg) = resolve_primary_workspace(exec)?
     let target_index: Option<u64> = .None
     for i in 0..primary_cfg.worktrees.len() {
@@ -272,61 +287,61 @@ priv fn remove_worktree(
         }
     }
     let .Some(idx) = target_index else {
-        fail wsu.error.msg("Worktree '$name' is not registered in this workspace.")
+        fail ww.error.msg("Worktree '$name' is not registered in this workspace.")
     }
     let wt_path = primary_cfg.worktrees[idx].path.clone()
     // Refuse removal if the caller's working directory is inside the target worktree.
     let caller_raw = if exec.cwd.is_empty() { "." } else { exec.cwd }
-    let caller_abs = resolve_existing_or_ancestor(caller_raw)
-    let target_abs = resolve_existing_or_ancestor(wt_path)
-    if is_same_or_descendant(caller_abs, target_abs) {
-        fail wsu.error.msg("Cannot remove worktree '$name' while current directory is inside '$wt_path'. Change to another directory first.")
+    let caller_abs = ww.workspace.resolve_existing_or_ancestor(caller_raw)
+    let target_abs = ww.workspace.resolve_existing_or_ancestor(wt_path)
+    if ww.workspace.is_same_or_descendant(caller_abs, target_abs) {
+        fail ww.error.msg("Cannot remove worktree '$name' while current directory is inside '$wt_path'. Change to another directory first.")
     }
     let primary_exec = exec.with_cwd(primary_root)
-    if wsu.workspace.path_exists(wt_path) {
-        let attached_repos = wsu.workspace.list_child_git_repos(wt_path)?
+    if ww.workspace.path_exists(wt_path) {
+        let attached_repos = ww.workspace.list_child_git_repos(wt_path)?
         if !force {
             // Check every attached repo before modifying anything so a dirty repo aborts atomically.
             for repo in attached_repos {
                 let repo_exec = exec.with_cwd(std.path.join(wt_path, repo))
-                let work = wsu.git.worktree_unsaved_work(repo_exec)?
+                let work = ww.git.worktree_unsaved_work(repo_exec)?
                 if !work.is_empty() {
-                    fail wsu.error.msg("'$repo' in worktree '$name' has ${std.text.join(work, ", ")}. Commit and push first, or discard them with 'wsu worktree remove --force $name'.")
+                    fail ww.error.msg("'$repo' in worktree '$name' has ${std.text.join(work, ", ")}. Commit and push first, or discard them with 'ww worktree remove --force $name'.")
                 }
             }
         }
-        wsu.ops.info_line("Removing worktree '$name' ($wt_path)...")?
+        ww.ops.info_line("Removing worktree '$name' ($wt_path)...")?
         for repo in attached_repos {
             let primary_repo = std.path.join(primary_root, repo)
             let wt_repo = std.path.join(wt_path, repo)
-            if wsu.workspace.path_exists(std.path.join(primary_repo, ".git")) {
+            if ww.workspace.is_git_repo(primary_repo) {
                 remove_git_worktree(primary_exec, primary_repo, wt_repo, force)?
             }
         }
-        wsu.workspace.remove_tree(wt_path)?
+        ww.workspace.remove_tree(wt_path)?
     } else {
-        wsu.ops.info_line("Worktree '$name' directory '$wt_path' is already missing; pruning stale Git worktree entries...")?
+        ww.ops.info_line("Worktree '$name' directory '$wt_path' is already missing; pruning stale Git worktree entries...")?
     }
     // Prune any remaining stale Git worktree metadata (e.g. if a member directory was manually deleted).
     prune_primary_worktrees(primary_exec, primary_root)?
-    let remaining: Vec<wsu.workspace.WorktreeEntry> = []
+    let remaining: Vec<ww.workspace.WorktreeEntry> = []
     for i in 0..primary_cfg.worktrees.len() {
         if i != idx {
             remaining.push(primary_cfg.worktrees[i].clone())
         }
     }
     primary_cfg.worktrees = move remaining
-    wsu.workspace.write_config(primary_root, primary_cfg)?
-    wsu.ops.info_line("Success.")?
+    ww.workspace.write_config(primary_root, primary_cfg)?
+    ww.ops.info_line("Success.")?
 }
 
 /// Removes one linked Git worktree directory via `git -C <primary_repo> worktree remove [--force] <wt_repo>`.
 priv fn remove_git_worktree(
-    exec: wsu.process.ExecEnv,
+    exec: ww.process.ExecEnv,
     primary_repo: str,
     wt_repo: str,
     force: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
     let args: Vec<str> = ["-C", primary_repo.clone(), "worktree", "remove"]
     if force {
         args.push("--force")
@@ -334,31 +349,31 @@ priv fn remove_git_worktree(
     args.push(wt_repo.clone())
     if force {
         // Under --force, fall back to direct cleanup + prune if a directory inside the worktree was not registered with Git.
-        if wsu.process.try_run(exec, "git", args) is .None {
-            if wsu.workspace.path_exists(wt_repo) {
-                wsu.workspace.remove_tree(wt_repo)?
+        if ww.process.try_run(exec, "git", args) is .None {
+            if ww.workspace.path_exists(wt_repo) {
+                ww.workspace.remove_tree(wt_repo)?
             }
-            let _ = wsu.process.try_run(exec, "git", ["-C", primary_repo.clone(), "worktree", "prune"])
+            let _ = ww.process.try_run(exec, "git", ["-C", primary_repo.clone(), "worktree", "prune"])
         }
     } else {
-        let _ = wsu.process.run(exec, "git", args)?
+        let _ = ww.process.run(exec, "git", args)?
     }
 }
 
 /// Runs best-effort `git worktree prune` across all primary workspace repositories.
 priv fn prune_primary_worktrees(
-    primary_exec: wsu.process.ExecEnv,
+    primary_exec: ww.process.ExecEnv,
     primary_root: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
-    for repo in wsu.workspace.list_child_git_repos(primary_root)? {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    for repo in ww.workspace.list_child_git_repos(primary_root)? {
         let primary_repo = std.path.join(primary_root, repo)
-        let _ = wsu.process.try_run(primary_exec, "git", ["-C", primary_repo, "worktree", "prune"])
+        let _ = ww.process.try_run(primary_exec, "git", ["-C", primary_repo, "worktree", "prune"])
     }
 }
 
-/// Best-effort cleanup if `wsu worktree new` fails partway through attaching repos.
+/// Best-effort cleanup if `ww worktree new` fails partway through attaching repos.
 priv fn rollback_partial_worktree(
-    exec: wsu.process.ExecEnv,
+    exec: ww.process.ExecEnv,
     primary_root: str,
     wt_root: str,
     attached: Vec<str>,
@@ -366,28 +381,27 @@ priv fn rollback_partial_worktree(
     for repo in attached {
         let primary_repo = std.path.join(primary_root, repo)
         let wt_repo = std.path.join(wt_root, repo)
-        let _ = wsu.process.try_run(exec, "git", ["-C", primary_repo.clone(), "worktree", "remove", "--force", wt_repo])
-        let _ = wsu.process.try_run(exec, "git", ["-C", primary_repo, "worktree", "prune"])
+        let _ = ww.process.try_run(exec, "git", ["-C", primary_repo.clone(), "worktree", "remove", "--force", wt_repo])
+        let _ = ww.process.try_run(exec, "git", ["-C", primary_repo, "worktree", "prune"])
     }
     try {
-        wsu.workspace.remove_tree(wt_root)?
+        ww.workspace.remove_tree(wt_root)?
     } catch {
-        wsu.error.WsuError { message } => std.sys.Stdio.eprintln("warning: rollback cleanup failed: $message")
+        ww.error.WwError { message } => std.sys.Stdio.eprintln("warning: rollback cleanup failed: $message")
     }
 }
 
-/// Resolves the primary workspace root and its parsed `.wsu.toml` from either the primary workspace or a linked worktree.
+/// Resolves the primary workspace root and its parsed `weld-workspace.toml` from either the primary workspace or a linked worktree.
 priv fn resolve_primary_workspace(
-    exec: wsu.process.ExecEnv,
-) -> (str, wsu.workspace.WorkspaceConfig) needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let current = wsu.ops.workspace_of(exec)?
-    let current_cfg = wsu.workspace.read_config(current.cwd)?
+    exec: ww.process.ExecEnv,
+) -> (str, ww.workspace.WorkspaceConfig) needs { std.sys.Fs } fails { ww.error.WwError } {
+    let (current, current_cfg) = ww.ops.workspace_with_config(exec)?
     if current_cfg.parent is .Some(parent_root) {
         let root = parent_root.clone()
-        if !wsu.workspace.path_exists(std.path.join(root, wsu.workspace.MARKER_FILE)) {
-            fail wsu.error.msg("Primary workspace '$root' not found (missing .wsu.toml).")
+        if !ww.workspace.path_exists(std.path.join(root, ww.workspace.MARKER_FILE)) {
+            fail ww.error.msg("Primary workspace '$root' not found (missing weld-workspace.toml).")
         }
-        let primary_cfg = wsu.workspace.read_config(root)?
+        let primary_cfg = ww.workspace.read_config(root)?
         return (root, primary_cfg)
     }
     (current.cwd.clone(), current_cfg)
@@ -397,15 +411,15 @@ priv fn resolve_primary_workspace(
 priv fn resolve_selected_repos(
     primary_root: str,
     requested: Option<Vec<str>>,
-) -> Vec<str> needs { std.sys.Fs } fails { wsu.error.WsuError } {
-    let available = wsu.workspace.list_child_git_repos(primary_root)?
+) -> Vec<str> needs { std.sys.Fs } fails { ww.error.WwError } {
+    let available = ww.workspace.list_child_git_repos(primary_root)?
     let .Some(names) = requested else {
         return available
     }
     let selected: Vec<str> = []
     for name in names {
         if !available.contains(name) {
-            fail wsu.error.msg("Repository '$name' not found in primary workspace '$primary_root'.")
+            fail ww.error.msg("Repository '$name' not found in primary workspace '$primary_root'.")
         }
         if !selected.contains(name) {
             selected.push(name.clone())
@@ -414,90 +428,37 @@ priv fn resolve_selected_repos(
     selected
 }
 
-/// Computes the normalized absolute target path for `wsu worktree new`.
+/// Computes the normalized absolute target path for `ww worktree new`.
 /// Defaults to `../<name>` relative to `primary_root`; resolves relative `--path` against the caller's working directory.
 priv fn resolve_new_worktree_path(
-    exec: wsu.process.ExecEnv,
+    exec: ww.process.ExecEnv,
     primary_root: str,
     name: str,
     custom_path: Option<str>,
-) -> str needs { std.sys.Fs } fails { wsu.error.WsuError } {
+) -> str needs { std.sys.Fs } fails { ww.error.WwError } {
     match custom_path {
         .Some(raw) => {
             if std.path.is_abs(raw) {
-                return resolve_existing_or_ancestor(raw)
+                return ww.workspace.resolve_existing_or_ancestor(raw)
             }
             let caller_raw = if exec.cwd.is_empty() { "." } else { exec.cwd }
-            let caller_abs = wsu.workspace.resolve_path(caller_raw)?
-            resolve_existing_or_ancestor(std.path.join(caller_abs, raw))
+            let caller_abs = ww.workspace.resolve_path(caller_raw)?
+            ww.workspace.resolve_existing_or_ancestor(std.path.join(caller_abs, raw))
         }
         .None => {
             let .Ok(parent_dir) = (try std.path.parent(primary_root)) else {
-                fail wsu.error.msg("cannot determine parent directory of workspace '$primary_root'; pass --path <dir> explicitly.")
+                fail ww.error.msg("cannot determine parent directory of workspace '$primary_root'; pass --path <dir> explicitly.")
             }
             if parent_dir.is_empty() || parent_dir == primary_root {
-                fail wsu.error.msg("cannot determine parent directory of workspace '$primary_root'; pass --path <dir> explicitly.")
+                fail ww.error.msg("cannot determine parent directory of workspace '$primary_root'; pass --path <dir> explicitly.")
             }
-            resolve_existing_or_ancestor(std.path.join(parent_dir, name))
+            ww.workspace.resolve_existing_or_ancestor(std.path.join(parent_dir, name))
         }
     }
-}
-
-/// Resolves `path` via `Fs.resolve` when it exists, or resolves the nearest existing ancestor and re-joins remaining segments.
-/// Keeps symlink-canonical paths consistent even when the leaf directory has not yet been created or was already removed.
-pub fn resolve_existing_or_ancestor(path: str) -> str needs { std.sys.Fs } {
-    let normalized = std.path.normalize(path)
-    if (try std.sys.Fs.resolve(normalized)) is .Ok(resolved) {
-        return resolved
-    }
-    let tail: Vec<str> = []
-    let cursor = normalized.clone()
-    while !std.path.is_root(cursor) {
-        let .Ok(leaf) = (try std.path.file_name(cursor)) else {
-            break
-        }
-        let .Ok(parent) = (try std.path.parent(cursor)) else {
-            break
-        }
-        if parent.is_empty() || parent == cursor {
-            break
-        }
-        tail.push(move leaf)
-        cursor = move parent
-        if (try std.sys.Fs.resolve(cursor)) is .Ok(resolved) {
-            let joined = resolved
-            let i = tail.len()
-            while i > 0 {
-                i -= 1
-                joined = std.path.join(joined, tail[i])
-            }
-            return std.path.normalize(joined)
-        }
-    }
-    normalized
-}
-
-/// Returns true when `candidate` is identical to `dir` or located underneath `dir`.
-pub fn is_same_or_descendant(candidate: str, dir: str) -> bool {
-    let norm_c = trim_trailing_slash(std.path.normalize(candidate))
-    let norm_d = trim_trailing_slash(std.path.normalize(dir))
-    if norm_c == norm_d {
-        return true
-    }
-    if norm_d == "/" {
-        return norm_c.starts_with("/")
-    }
-    norm_c.starts_with("$norm_d/")
 }
 
 priv fn paths_equal(a: str, b: str) -> bool needs { std.sys.Fs } {
-    trim_trailing_slash(resolve_existing_or_ancestor(a)) == trim_trailing_slash(resolve_existing_or_ancestor(b))
-}
-
-priv fn trim_trailing_slash(p: str) -> str {
-    if p == "/" {
-        return p.clone()
-    }
-    let end = std.text.rskip_bytes(p, p.len(), { b => b == '/' })
-    if end == 0 && p.starts_with("/") { "/" } else { p[0..end].clone() }
+    let ra = ww.workspace.resolve_existing_or_ancestor(a)
+    let rb = ww.workspace.resolve_existing_or_ancestor(b)
+    ww.workspace.is_same_or_descendant(ra, rb) && ww.workspace.is_same_or_descendant(rb, ra)
 }

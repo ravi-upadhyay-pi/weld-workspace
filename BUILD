@@ -1,6 +1,6 @@
 load("@rules_blood//rules:defs.bzl", "blood_binary", "blood_library", "blood_lint", "blood_test")
 
-# Blood capability effects granted to `wsu` packages (wall clock, env vars, filesystem, subprocesses, stdio).
+# Blood capability effects granted to `ww` packages (wall clock, env vars, filesystem, subprocesses, stdio).
 CAPS = [
     "Clock",
     "Env",
@@ -12,7 +12,7 @@ CAPS = [
 # Shared library package excluding `main.blood` and `*_tests.blood` so the binary and tests both depend on `:lib`.
 blood_library(
     name = "lib",
-    package_name = "wsu.lib",
+    package_name = "ww.lib",
     srcs = glob(
         ["src/*.blood"],
         exclude = [
@@ -23,9 +23,9 @@ blood_library(
     caps = CAPS,
 )
 
-# Standalone `wsu` CLI executable.
+# Standalone `ww` CLI executable.
 blood_binary(
-    name = "wsu",
+    name = "ww",
     srcs = ["src/main.blood"],
     caps = CAPS,
     deps = [":lib"],
@@ -34,7 +34,7 @@ blood_binary(
 # Unit and integration test suite executed by `weld test //:test`.
 blood_test(
     name = "test",
-    package_name = "wsu.tests",
+    package_name = "ww.tests",
     srcs = glob(["src/*_tests.blood"]),
     caps = CAPS,
     data = glob(["golden/**"]),
@@ -47,7 +47,7 @@ blood_test(
 # Static linter target checking all Blood sources in `src/` via `weld test //:lint`.
 blood_lint(
     name = "lint",
-    package_name = "wsu.lint",
+    package_name = "ww.lint",
     srcs = glob(["src/*.blood"]),
     caps = CAPS,
     deps = ["@blood_golden//:golden"],

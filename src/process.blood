@@ -1,4 +1,4 @@
-namespace wsu.process
+namespace ww.process
 
 /// A name and value: an environment variable, or a program name and the path to run for it.
 @derive(Eq, Show)
@@ -31,7 +31,7 @@ pub fn run(
     exec: ExecEnv,
     program: str,
     args: Vec<str>,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { wsu.error.WsuError } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
     let command = std.sys.Command {
         program: resolve_program(exec, program)
         args: args.clone()
@@ -44,7 +44,7 @@ pub fn run(
     let output = try {
         std.sys.run_bytes(command, 0)?
     } catch {
-        e => fail wsu.error.from_io("failed to execute '$program'", e)
+        e => fail ww.error.from_io("failed to execute '$program'", e)
     }
     let stdout = std.text.from_utf8_lossy(output.stdout)
     if output.status == std.sys.Exit.Code(0) {
@@ -52,7 +52,7 @@ pub fn run(
     }
     let stderr = std.text.from_utf8_lossy(output.stderr).trim()
     let reason = if stderr.is_empty() { stdout.trim() } else { move stderr }
-    fail wsu.error.msg("command failed ($program ${std.text.join(args, " ")}): $reason")
+    fail ww.error.msg("command failed ($program ${std.text.join(args, " ")}): $reason")
 }
 
 /// Runs `program` and returns its stdout, or `.None` when it cannot run or exits with an error.

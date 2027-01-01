@@ -1,4 +1,4 @@
-namespace wsu.gitbutler_tests
+namespace ww.gitbutler_tests
 
 test "parse_status_json reads stacked branches and push hints" {
     let json = """
@@ -49,14 +49,14 @@ test "parse_status_json reads stacked branches and push hints" {
     }
     """
 
-    let .Some(branches) = wsu.gitbutler.parse_status_json(json) else {
+    let .Some(branches) = ww.gitbutler.parse_status_json(json) else {
         assert false
         return
     }
     assert branches == [
-        wsu.gitbutler.VirtualBranch { name: "feat-login", hint: .NoRemote }
-        wsu.gitbutler.VirtualBranch { name: "feat-oauth", hint: .Ahead }
-        wsu.gitbutler.VirtualBranch { name: "fix-typos", hint: .Pushed }
+        ww.gitbutler.VirtualBranch { name: "feat-login", hint: .NoRemote }
+        ww.gitbutler.VirtualBranch { name: "feat-oauth", hint: .Ahead }
+        ww.gitbutler.VirtualBranch { name: "fix-typos", hint: .Pushed }
     ]
 }
 
@@ -72,20 +72,20 @@ test "parse_status_json handles flat branches shape empty stacks and invalid inp
       ]
     }
     """
-    let .Some(flat) = wsu.gitbutler.parse_status_json(flat_json) else {
+    let .Some(flat) = ww.gitbutler.parse_status_json(flat_json) else {
         assert false
         return
     }
     assert flat == [
-        wsu.gitbutler.VirtualBranch { name: "feat-a", hint: .Unknown }
-        wsu.gitbutler.VirtualBranch { name: "feat-e", hint: .Unknown }
+        ww.gitbutler.VirtualBranch { name: "feat-a", hint: .Unknown }
+        ww.gitbutler.VirtualBranch { name: "feat-e", hint: .Unknown }
     ]
 
-    let empty = wsu.gitbutler.parse_status_json("{\"stacks\": []}")
+    let empty = ww.gitbutler.parse_status_json("{\"stacks\": []}")
     assert empty == .Some([])
 
-    assert wsu.gitbutler.parse_status_json("not-json") is .None
-    assert wsu.gitbutler.parse_status_json("{\"unrelated\": 1}") is .None
+    assert ww.gitbutler.parse_status_json("not-json") is .None
+    assert ww.gitbutler.parse_status_json("{\"unrelated\": 1}") is .None
 }
 
 test "parse_virtual_branches_toml matches workspace and applied non-archived branches" {
@@ -127,13 +127,13 @@ test "parse_virtual_branches_toml matches workspace and applied non-archived bra
     name = "gitbutler/workspace"
     """
 
-    let active = wsu.gitbutler.parse_virtual_branches_toml(toml)
+    let active = ww.gitbutler.parse_virtual_branches_toml(toml)
     assert active == ["feat-login", "feat-signup", "inline-head"]
 }
 
 test "clean_ref_name strips remote and local ref prefixes" {
-    assert wsu.gitbutler.clean_ref_name("refs/remotes/origin/main\n") == "main"
-    assert wsu.gitbutler.clean_ref_name("refs/remotes/upstream/feature/api") == "feature/api"
-    assert wsu.gitbutler.clean_ref_name("refs/heads/trunk") == "trunk"
-    assert wsu.gitbutler.clean_ref_name("main") == "main"
+    assert ww.gitbutler.clean_ref_name("refs/remotes/origin/main\n") == "main"
+    assert ww.gitbutler.clean_ref_name("refs/remotes/upstream/feature/api") == "feature/api"
+    assert ww.gitbutler.clean_ref_name("refs/heads/trunk") == "trunk"
+    assert ww.gitbutler.clean_ref_name("main") == "main"
 }

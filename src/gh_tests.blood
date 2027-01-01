@@ -1,0 +1,193 @@
+namespace ww.gh_tests
+
+test "parse_remote_url_standard_formats_extracts_parts" {
+    // Arrange: representative SSH, ssh://, HTTPS, and trailing-slash/dot-git URLs.
+    let scp = "git@github.com:alice/my-lib.git"
+    let scp_no_ext = "git@ghe.example.com:org/tool/"
+    let ssh_scheme = "ssh://git@github.com/alice/rules-blood.git"
+    let https = "https://github.com/alice/demo.git"
+    let https_ghe = "https://ghe.example.com/team/service/"
+
+    // Act: parse each URL.
+    let parsed_scp = ww.gh.parse_remote_url(scp)
+    let parsed_scp_no_ext = ww.gh.parse_remote_url(scp_no_ext)
+    let parsed_ssh = ww.gh.parse_remote_url(ssh_scheme)
+    let parsed_https = ww.gh.parse_remote_url(https)
+    let parsed_https_ghe = ww.gh.parse_remote_url(https_ghe)
+
+    // Assert: each URL yields the expected host, owner, repo, and protocol.
+    assert parsed_scp == .Some(ww.gh.RemoteInfo { host: "github.com", owner: "alice", repo: "my-lib", protocol: "ssh" })
+    assert parsed_scp_no_ext == .Some(ww.gh.RemoteInfo { host: "ghe.example.com", owner: "org", repo: "tool", protocol: "ssh" })
+    assert parsed_ssh == .Some(ww.gh.RemoteInfo { host: "github.com", owner: "alice", repo: "rules-blood", protocol: "ssh" })
+    assert parsed_https == .Some(ww.gh.RemoteInfo { host: "github.com", owner: "alice", repo: "demo", protocol: "https" })
+    assert parsed_https_ghe == .Some(ww.gh.RemoteInfo { host: "ghe.example.com", owner: "team", repo: "service", protocol: "https" })
+}
+
+test "parse_remote_url_userinfo_port_and_scp_extracts_parts" {
+    // Arrange: URLs with userinfo tokens, explicit ports, `@` in repo names, and SCP leading slashes.
+    let https_token = "https://user:token@github.com/o/r.git"
+    let ssh_at_repo = "ssh://github.com/o/r@v2.git"
+    let ssh_port = "ssh://git@github.com:22/o/r.git"
+    let scp_leading_slash = "git@host:/o/r.git"
+
+    // Act: parse each edge-case URL.
+    let parsed_https_token = ww.gh.parse_remote_url(https_token)
+    let parsed_ssh_at_repo = ww.gh.parse_remote_url(ssh_at_repo)
+    let parsed_ssh_port = ww.gh.parse_remote_url(ssh_port)
+    let parsed_scp_slash = ww.gh.parse_remote_url(scp_leading_slash)
+
+    // Assert: authority parsing never bleeds into the repo path and ports/leading slashes are stripped.
+    assert parsed_https_token == .Some(ww.gh.RemoteInfo { host: "github.com", owner: "o", repo: "r", protocol: "https" })
+    assert parsed_ssh_at_repo == .Some(ww.gh.RemoteInfo { host: "github.com", owner: "o", repo: "r@v2", protocol: "ssh" })
+    assert parsed_ssh_port == .Some(ww.gh.RemoteInfo { host: "github.com", owner: "o", repo: "r", protocol: "ssh" })
+    assert parsed_scp_slash == .Some(ww.gh.RemoteInfo { host: "host", owner: "o", repo: "r", protocol: "ssh" })
+}
+
+test "parse_remote_url_invalid_inputs_returns_none" {
+    // Arrange: local filesystem paths, malformed authorities, and incomplete URLs.
+    let cases: Vec<str> = [
+        ""
+        "/tmp/repos/my-lib.git"
+        "./local-repo"
+        "file:///tmp/remotes/my-lib.git"
+        "dir/sub:o/r"
+        "https://git hub.com/o/r.git"
+        "https://github.com:abc/o/r.git"
+        "https://github.com:/o/r.git"
+        "https://github.com/only-owner"
+        "https://github.com/a/b/c"
+        "git@github.com:only-repo.git"
+    ]
+
+    // Act: parse every invalid input.
+    let results: Vec<Option<ww.gh.RemoteInfo>> = []
+    for raw in cases {
+        results.push(ww.gh.parse_remote_url(raw))
+    }
+
+    // Assert: none are misidentified as GitHub remote URLs.
+    for item in results {
+        assert item is .None
+    }
+}
+
+test "remote_url_protocol_and_host_formats_clone_url" {
+    // Arrange: host, owner, and repo inputs.
+    let host = "ghe.example.com"
+    let owner = "alice"
+    let repo = "app"
+
+    // Act: format SSH and HTTPS URLs.
+    let ssh_url = ww.gh.remote_url(ww.gh.RemoteInfo { host: host.clone(), owner: owner.clone(), repo: repo.clone(), protocol: "ssh" })
+    let https_url = ww.gh.remote_url(ww.gh.RemoteInfo { host, owner, repo, protocol: "https" })
+
+    // Assert: exact SSH and HTTPS remote URL formats.
+    assert ssh_url == "git@ghe.example.com:alice/app.git"
+    assert https_url == "https://ghe.example.com/alice/app.git"
+}
+
+test "substitute_template_tokens_all_placeholders_replaces_exact_tokens" {
+    // Arrange: template text containing all supported placeholders and unrelated braces.
+    let input = "name={{REPO_NAME}} owner={{OWNER}} branch={{MAIN_BRANCH}} other={{UNKNOWN}}"
+
+    // Act: substitute tokens.
+    let output = ww.gh.substitute_template_tokens(
+        input,
+        ww.gh.TemplateVars { repo_name: "my-app", owner: "alice", main_branch: "trunk" },
+    )
+
+    // Assert: only known tokens are replaced.
+    assert output == "name=my-app owner=alice branch=trunk other={{UNKNOWN}}"
+}
+
+test "normalize_visibility_valid_value_returns_trimmed" {
+    // Arrange: supported visibility string with surrounding whitespace.
+    let raw = " internal "
+
+    // Act: normalize visibility.
+    let result = ww.gh.normalize_visibility(raw)?
+
+    // Assert: trimmed valid visibility is returned.
+    assert result == "internal"
+}
+
+test "normalize_visibility_invalid_value_returns_error" {
+    // Arrange: unsupported visibility string.
+    let raw = "secret"
+
+    // Act: normalize invalid visibility.
+    let result = try ww.gh.normalize_visibility(raw)
+
+    // Assert: returns WwError.
+    assert result is .Err(_)
+}
+
+test "normalize_protocol_valid_value_returns_trimmed" {
+    // Arrange: supported protocol string with surrounding whitespace.
+    let raw = " https "
+
+    // Act: normalize protocol.
+    let result = ww.gh.normalize_protocol(raw)?
+
+    // Assert: trimmed valid protocol is returned.
+    assert result == "https"
+}
+
+test "normalize_protocol_invalid_value_returns_error" {
+    // Arrange: unsupported protocol string.
+    let raw = "ftp"
+
+    // Act: normalize invalid protocol.
+    let result = try ww.gh.normalize_protocol(raw)
+
+    // Assert: returns WwError.
+    assert result is .Err(_)
+}
+
+test "effective_host_unset_and_custom_returns_host" {
+    // Arrange: unset, blank, and custom host options.
+    let unset: Option<str> = .None
+    let blank: Option<str> = .Some("   ")
+    let custom: Option<str> = .Some(" ghe.example.com ")
+
+    // Act: resolve effective hosts.
+    let resolved_unset = ww.gh.effective_host(unset)
+    let resolved_blank = ww.gh.effective_host(blank)
+    let resolved_custom = ww.gh.effective_host(custom)
+
+    // Assert: defaults to github.com when empty and trims custom hosts.
+    assert resolved_unset == "github.com"
+    assert resolved_blank == "github.com"
+    assert resolved_custom == "ghe.example.com"
+}
+
+test "find_stale_weld_refs_sibling_manifests_matches_exact_ref" {
+    provide { std.sys.Host } {
+        // Arrange: workspace with renamed repo and sibling repos referencing old, prefix-similar, and unrelated repos.
+        let tmp = std.r#test.TempDir.with_prefix("ww-stale-refs-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "new-lib/.git"))?
+        std.sys.write_text(std.path.join(root, "new-lib/WELD"), "git_dep(url = \"https://github.com/alice/old-lib.git\")\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "consumer-url/.git"))?
+        std.sys.write_text(std.path.join(root, "consumer-url/WELD"), "git_dep(url = \"git@github.com:alice/old-lib.git\")\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "consumer-slug/.git"))?
+        std.sys.write_text(std.path.join(root, "consumer-slug/WELD"), "git_dep(url = \"https://github.com/alice/old-lib.git\")\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "consumer-other/.git"))?
+        std.sys.write_text(std.path.join(root, "consumer-other/WELD"), "git_dep(url = \"https://github.com/alice/old-lib-extra.git\")\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "consumer-owner/.git"))?
+        std.sys.write_text(std.path.join(root, "consumer-owner/WELD"), "git_dep(url = \"https://github.com/notalice/old-lib.git\")\n")?
+
+        // Act: scan sibling WELD files while skipping the renamed repo itself.
+        let stale = ww.gh.find_stale_weld_refs(ww.gh.StaleRefQuery {
+            root: root.clone()
+            skip_repo: "new-lib"
+            old_url: "https://github.com/alice/old-lib.git"
+            owner: "alice"
+            old_repo: "old-lib"
+        })?
+
+        // Assert: only true matches for alice/old-lib are reported.
+        assert stale == ["consumer-slug", "consumer-url"]
+    }
+}

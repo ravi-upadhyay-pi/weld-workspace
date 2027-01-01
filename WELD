@@ -1,4 +1,4 @@
-repo(name = "workspace_utils")
+repo(name = "weld_workspace")
 
 git_dep(
     name = "rules_blood",
