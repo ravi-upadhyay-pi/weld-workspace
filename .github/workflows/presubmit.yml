@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: ravi-upadhyay-pi/setup-ci/weld@main
+      - uses: ravi-upadhyay-pi/setup-ci/weld@weld-v0.3.0
         env:
           POST_JOB_STATUS: ${{ job.status }}
       - name: Build and test with Weld
