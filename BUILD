@@ -3,13 +3,13 @@ repo(name: "weld_workspace")
 git_dep(
     name: "rules_blood",
     url: "https://github.com/ravi-upadhyay-pi/rules-blood.git",
-    rev: "c6d67d382b93946c9aa7f0718554de0c56b67bed",
+    rev: "0a844de04cbbd20c9f97502fcbbd27e2cd638252",
 )
 
 git_dep(
     name: "blood_golden",
     url: "https://github.com/ravi-upadhyay-pi/blood-golden.git",
-    rev: "f802a82fa6fb05bfcb4171ab5716cec01775f879",
+    rev: "b039808ba1d33fc0baf191b4bf3d0e41c95c49d7",
 )
 
 load("@rules_blood//rules:defs.weld", blood)
