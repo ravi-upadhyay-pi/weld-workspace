@@ -1,4 +1,4 @@
 .blood/
-.buckconfig.local
-buck-out/
-/wsu
+.weld.local
+weld-out/
+/ww

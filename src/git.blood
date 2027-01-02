@@ -1,0 +1,536 @@
+namespace ww.git
+
+/// State of a local branch relative to the branch of the same name on the remote.
+@derive(Copy, Eq, Show)
+priv enum PushState {
+    UpToDate
+    Ahead
+    Behind
+    Diverged
+    NoRemote
+}
+
+priv struct Branch {
+    name: str
+    state: PushState
+    active: bool
+}
+
+/// Aggregated Git and Weld workspace status for one member repository.
+priv struct RepoStatus {
+    name: str
+    workspace_tags: Vec<str>
+    missing: bool = false
+    branches: Vec<Branch> = []
+    uncommitted_count: u64 = 0
+    last_fetch_unix: Option<u64> = .None
+}
+
+/// A manifest entry that points a Weld repo at a local path.
+priv struct Override {
+    path: str
+    tag: str
+    managed: bool
+}
+
+/// Describes unsaved work in a primary repository checkout at `repo.cwd`, such as "2 unpushed commits".
+pub fn unsaved_work(
+    repo: ww.process.ExecEnv,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    collect_unsaved_work(repo, true)?
+}
+
+/// Describes unsaved work in a linked Git worktree at `repo.cwd`.
+/// Scopes unpushed commit checks to the worktree's own `HEAD` (unless checked out on `gitbutler/workspace`)
+/// so unrelated WIP branches in the primary workspace do not falsely block removing a clean worktree.
+pub fn worktree_unsaved_work(
+    repo: ww.process.ExecEnv,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    collect_unsaved_work(repo, false)?
+}
+
+/// Shared unsaved-work inspector used by both `ww remove` (all branches) and `ww worktree remove` (worktree-scoped).
+priv fn collect_unsaved_work(
+    repo: ww.process.ExecEnv,
+    all_branches: bool,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    let work: Vec<str> = []
+    if ww.workspace.is_git_repo(repo.cwd) {
+        // Request all untracked files explicitly so local Git config cannot hide them.
+        let args: Vec<str> = ["status", "--porcelain", "--untracked-files=all"]
+        push_count(mut work, ww.process.run(repo, "git", args)?.lines().len(), "uncommitted file", "uncommitted files")
+    }
+    push_count(mut work, ww.process.run(repo, "git", ["stash", "list"])?.lines().len(), "stash", "stashes")
+    let head = current_branch(repo)
+    let is_gb = ww.gitbutler.is_workspace_branch(head)
+    let rev_args: Vec<str> = if all_branches || is_gb {
+        // Exclude GitButler's synthetic integration refs so its auto-generated workspace commit does not trigger false positives.
+        let args: Vec<str> = [
+            "rev-list",
+            "--exclude=gitbutler/workspace",
+            "--exclude=gitbutler/target",
+            "--branches",
+        ]
+        if !is_gb {
+            args.push("HEAD")
+        }
+        args.push("--not")
+        args.push("--remotes")
+        args
+    } else if head.is_empty() {
+        // For a detached linked worktree, only commits unreachable from any remote or local branch would be orphaned.
+        ["rev-list", "HEAD", "--not", "--remotes", "--branches"]
+    } else {
+        // For a linked worktree on a branch (including `but commit -b <branch>`), guard unpushed commits on that branch.
+        ["rev-list", "HEAD", "--not", "--remotes"]
+    }
+    let unpushed = ww.process.run(repo, "git", rev_args)?
+    push_count(mut work, unpushed.lines().len(), "unpushed commit", "unpushed commits")
+    if is_gb {
+        // Also guard virtual branches tracked only by GitButler (without unpushed `refs/heads/*` commits).
+        let extra = ww.gitbutler.unpushed_virtual_branch_count(repo)
+        push_count(mut work, extra, "unpushed virtual branch", "unpushed virtual branches")
+    }
+    work
+}
+
+/// Resolves the base ref to detach a new linked worktree at for the primary repository at `repo.cwd`.
+/// Prefers `origin/HEAD`, then configured `origin/<main_branch>`, then `origin/main`/`origin/master`, falling back to `HEAD`.
+pub fn resolve_worktree_base_ref(
+    repo: ww.process.ExecEnv,
+    repo_name: str,
+    main_branch: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    if ww.process.try_run(repo, "git", ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]) is .Some(sym) {
+        let trimmed = sym.trim()
+        if (try std.text.strip_prefix(trimmed, "refs/remotes/")) is .Ok(short_ref) {
+            if !short_ref.is_empty() && ref_resolves_to_commit(repo, trimmed) {
+                return short_ref
+            }
+        }
+    }
+    if main_branch is .Some(branch) && !branch.is_empty() {
+        let remote_ref = "refs/remotes/origin/$branch"
+        if ref_resolves_to_commit(repo, remote_ref) {
+            return "origin/$branch"
+        }
+    }
+    if ref_resolves_to_commit(repo, "refs/remotes/origin/main") {
+        return "origin/main"
+    }
+    if ref_resolves_to_commit(repo, "refs/remotes/origin/master") {
+        return "origin/master"
+    }
+    if ref_resolves_to_commit(repo, "HEAD") {
+        return "HEAD"
+    }
+    fail ww.error.msg("cannot create worktree for '$repo_name': repository has no commits yet.")
+}
+
+/// Returns the leading Git config flags required for `use_but` (file-backed refs even if Git defaults to reftable).
+pub fn ref_format_args(use_but: bool) -> Vec<str> {
+    if use_but { ["-c", "init.defaultRefFormat=files"] } else { [] }
+}
+
+/// Clones `url` into `<workspace>/<repo_name>`, forcing file-backed refs when `use_but` is true.
+pub fn clone_repo(
+    workspace: ww.process.ExecEnv,
+    url: str,
+    repo_name: str,
+    use_but: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    let args = ref_format_args(use_but)
+    args.push("clone")
+    args.push("--")
+    args.push(url.clone())
+    args.push(repo_name.clone())
+    let _ = ww.process.run(workspace, "git", args)?
+}
+
+/// Returns the short branch name of `HEAD`, or `""` when detached or unborn.
+pub fn current_branch(
+    repo: ww.process.ExecEnv,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    (ww.process.try_run(repo, "git", ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? "").trim()
+}
+
+/// Checks out `ws_branch` in `repo.cwd` (local ref, tracking `origin/<ws_branch>`, or new untracked branch from `main_branch`/`HEAD`).
+/// Returns `false` when already on `ws_branch` or when the repository has no commits yet.
+pub fn checkout_ws_branch(
+    repo: ww.process.ExecEnv,
+    ws_branch: str,
+    main_branch: Option<str>,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    if current_branch(repo) == ws_branch {
+        return false
+    }
+    if ref_resolves_to_commit(repo, "refs/heads/$ws_branch") {
+        let _ = ww.process.run(repo, "git", ["checkout", ws_branch.clone()])?
+        return true
+    }
+    if ref_resolves_to_commit(repo, "refs/remotes/origin/$ws_branch") {
+        let _ = ww.process.run(repo, "git", ["checkout", "-b", ws_branch.clone(), "--track", "origin/$ws_branch"])?
+        return true
+    }
+    if main_branch is .Some(mb) && !mb.is_empty() {
+        if ref_resolves_to_commit(repo, "refs/remotes/origin/$mb") {
+            let _ = ww.process.run(repo, "git", ["checkout", "--no-track", "-b", ws_branch.clone(), "origin/$mb"])?
+            return true
+        }
+        if ref_resolves_to_commit(repo, "refs/heads/$mb") {
+            let _ = ww.process.run(repo, "git", ["checkout", "-b", ws_branch.clone(), mb.clone()])?
+            return true
+        }
+    }
+    if ref_resolves_to_commit(repo, "HEAD") {
+        let _ = ww.process.run(repo, "git", ["checkout", "-b", ws_branch.clone()])?
+        return true
+    }
+    false
+}
+
+/// Returns true when `branch` is currently checked out in any worktree of the repository at `repo.cwd`.
+pub fn is_branch_checked_out(
+    repo: ww.process.ExecEnv,
+    branch: str,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let target = "branch refs/heads/$branch"
+    let listing = ww.process.try_run(repo, "git", ["worktree", "list", "--porcelain"]) ?? ""
+    for line in listing.lines() {
+        if line.trim() == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true when `ref_name` resolves to a commit object in `repo.cwd`.
+pub fn ref_resolves_to_commit(
+    repo: ww.process.ExecEnv,
+    ref_name: str,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    ww.process.try_run(repo, "git", ["rev-parse", "--verify", "--quiet", "$ref_name^{commit}"]) is .Some(_)
+}
+
+/// Returns a short display label for the checked-out branch or detached commit of `repo.cwd`.
+/// When `HEAD` is on `gitbutler/workspace`, resolves active virtual branches or target branch instead.
+pub fn head_summary(
+    repo: ww.process.ExecEnv,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let head = current_branch(repo)
+    if ww.gitbutler.is_workspace_branch(head) {
+        return match ww.gitbutler.workspace_branches(repo) {
+            .Virtual { branches } => {
+                let names: Vec<str> = []
+                for vb in branches {
+                    names.push(vb.name.clone())
+                }
+                if names.is_empty() { "gitbutler" } else { std.text.join(names, "+") }
+            }
+            .Target { name } => name
+            .None => "gitbutler"
+        }
+    }
+    if !head.is_empty() {
+        return head
+    }
+    match ww.process.try_run(repo, "git", ["rev-parse", "--short=7", "HEAD"]) {
+        .Some(commit) => {
+            let short = commit.trim()
+            if short.is_empty() { "detached" } else { "HEAD($short)" }
+        }
+        .None => "detached"
+    }
+}
+
+priv fn push_count(mut out: Vec<str>, count: u64, singular: str, plural: str) {
+    if count > 0 {
+        out.push("$count ${if count == 1 { singular } else { plural }}")
+    }
+}
+
+/// Renders the status of every repository in the workspace at `exec.cwd`, one line each.
+pub fn status_text(
+    exec: ww.process.ExecEnv,
+    remote: str,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    let statuses = collect_statuses(exec, remote)?
+    let name_width: u64 = 0
+    for status in statuses {
+        name_width = std.num.max(name_width, status.name.len())
+    }
+    let now_unix = unix_seconds(std.sys.Clock.wall())
+    let text = std.text.Builder.new()
+    for group in 0..3 {
+        for status in statuses {
+            if attention_group(status) == group {
+                text.push_line(format_status(status, name_width, now_unix))
+            }
+        }
+    }
+    text.finish()
+}
+
+/// Discovers member repositories from immediate child directories containing `.git` plus `WELD` overrides.
+/// Missing `ww`-managed Weld overrides are included with `missing = true`.
+priv fn collect_statuses(
+    exec: ww.process.ExecEnv,
+    remote: str,
+) -> Vec<RepoStatus> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    let child_repos = ww.workspace.list_child_git_repos(exec.cwd)?
+    let overrides = list_overrides(exec.cwd)?
+    let paths: Vec<str> = []
+    for repo in child_repos {
+        paths.push(repo.clone())
+    }
+    for entry in overrides {
+        if !entry.path.is_empty() && entry.path != "." {
+            paths.push(entry.path.clone())
+        }
+    }
+    let statuses: Vec<RepoStatus> = []
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(".")
+    for path in paths {
+        if !seen.insert(path.clone()) {
+            continue
+        }
+        let tags: Vec<str> = []
+        let is_managed_override = false
+        for entry in overrides {
+            if entry.path == path {
+                tags.push(entry.tag.clone())
+                is_managed_override = is_managed_override || entry.managed
+            }
+        }
+        let directory = exec.path(path)
+        if ww.workspace.is_git_repo(directory) {
+            statuses.push(repo_status(exec.with_cwd(directory), path, remote, move tags)?)
+        } else if is_managed_override {
+            statuses.push(RepoStatus { name: path.clone(), workspace_tags: move tags, missing: true })
+        }
+    }
+    statuses
+}
+
+priv fn list_overrides(root: str) -> Vec<Override> needs { std.sys.Fs } fails { ww.error.WwError } {
+    let overrides: Vec<Override> = []
+    for entry in ww.weld.workspace_overrides(root)? {
+        overrides.push(Override {
+            path: ww.workspace.normalize_rel_path(entry.path)
+            tag: "weld:${entry.repo_name}"
+            managed: entry.managed
+        })
+    }
+    overrides
+}
+
+/// Inspects one checked-out Git repository's branches, dirty file count, and last fetch timestamp.
+priv fn repo_status(
+    repo: ww.process.ExecEnv,
+    name: str,
+    remote: str,
+    move workspace_tags: Vec<str>,
+) -> RepoStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    RepoStatus {
+        name: name.clone()
+        workspace_tags: move workspace_tags
+        branches: list_branches(repo, remote)?
+        uncommitted_count: ww.process.run(repo, "git", ["status", "--porcelain"])?.lines().len()
+        last_fetch_unix: last_fetch_time(repo)
+    }
+}
+
+/// Lists local branches, then the checked-out branch or commit if it is not one of them.
+priv fn list_branches(
+    repo: ww.process.ExecEnv,
+    remote: str,
+) -> Vec<Branch> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    let head = current_branch(repo)
+    let is_gb = ww.gitbutler.is_workspace_branch(head)
+    let gb = if is_gb { ww.gitbutler.workspace_branches(repo) } else { ww.gitbutler.WorkspaceBranches.None }
+    let active_names = active_branch_names(head, gb)
+    let branches: Vec<Branch> = []
+    for name in ww.process.run(repo, "git", ["for-each-ref", "--format=%(refname:short)", "refs/heads"])?.lines() {
+        // Hide internal `gitbutler/workspace` and `gitbutler/target` branches; active virtual branches are merged below.
+        if ww.gitbutler.is_internal_branch(name) {
+            continue
+        }
+        branches.push(Branch {
+            name: name.clone()
+            state: push_state(repo, name, remote)
+            active: active_names.contains(name)
+        })
+    }
+    if is_gb {
+        append_gitbutler_branches(mut branches, repo, gb)
+    } else if head.is_empty() {
+        let commit = ww.process.run(repo, "git", ["rev-parse", "--short=7", "HEAD"])?.trim()
+        branches.push(Branch { name: "HEAD($commit)", state: .UpToDate, active: true })
+    } else if !branches.any({ branch => branch.active }) {
+        // The branch exists only by name until its first commit.
+        branches.push(Branch { name: move head, state: .NoRemote, active: true })
+    }
+    branches
+}
+
+/// Resolves the branch names that should be marked active (`*`) for either a GitButler workspace or standard Git HEAD.
+priv fn active_branch_names(head: str, gb: ww.gitbutler.WorkspaceBranches) -> Vec<str> {
+    match gb {
+        .Virtual { branches } => {
+            let names: Vec<str> = []
+            for vb in branches {
+                names.push(vb.name.clone())
+            }
+            names
+        }
+        .Target { name } => [name.clone()]
+        .None => {
+            if head.is_empty() || ww.gitbutler.is_internal_branch(head) {
+                []
+            } else {
+                [head.clone()]
+            }
+        }
+    }
+}
+
+/// Appends active GitButler virtual branches (or the resolved target branch) that are not already in `refs/heads`.
+priv fn append_gitbutler_branches(
+    mut branches: Vec<Branch>,
+    repo: ww.process.ExecEnv,
+    gb: ww.gitbutler.WorkspaceBranches,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match gb {
+        .Virtual { branches: vbranches } => {
+            for vb in vbranches {
+                if branches.any({ b => b.name == vb.name }) {
+                    continue
+                }
+                let state = match vb.hint {
+                    .Pushed => PushState.UpToDate
+                    .Ahead => PushState.Ahead
+                    .NoRemote => PushState.NoRemote
+                    .Unknown => {
+                        if ww.gitbutler.has_remote_branch(repo, vb.name) {
+                            PushState.UpToDate
+                        } else {
+                            PushState.NoRemote
+                        }
+                    }
+                }
+                branches.push(Branch { name: vb.name.clone(), state, active: true })
+            }
+        }
+        .Target { name } => {
+            if !branches.any({ b => b.name == name }) {
+                branches.push(Branch { name: name.clone(), state: .UpToDate, active: true })
+            }
+        }
+        .None => ()
+    }
+}
+
+/// Compares local `branch` against `<remote>/<branch>` via `git rev-list --left-right --count`.
+priv fn push_state(
+    repo: ww.process.ExecEnv,
+    branch: str,
+    remote: str,
+) -> PushState needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let range = "refs/heads/$branch...refs/remotes/$remote/$branch"
+    let .Some(counts) = ww.process.try_run(repo, "git", ["rev-list", "--left-right", "--count", move range]) else {
+        return .NoRemote
+    }
+    let ahead_behind = std.text.split_whitespace(counts)
+    let is_ahead = ahead_behind[0] != "0"
+    let is_behind = ahead_behind[1] != "0"
+    if is_ahead && is_behind {
+        .Diverged
+    } else if is_ahead {
+        .Ahead
+    } else if is_behind {
+        .Behind
+    } else {
+        .UpToDate
+    }
+}
+
+/// Returns the modification time of `FETCH_HEAD` in Unix seconds as an approximation of the last `git fetch`.
+priv fn last_fetch_time(
+    repo: ww.process.ExecEnv,
+) -> Option<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(fetch_head) = ww.process.try_run(repo, "git", ["rev-parse", "--git-path", "FETCH_HEAD"]) else {
+        return .None
+    }
+    try {
+        .Some(unix_seconds(std.sys.Fs.stat(repo.path(fetch_head.trim()))?.modified))
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn unix_seconds(time: std.time.Timestamp) -> u64 {
+    (std.num.max(time.ns, 0) / 1_000_000_000).to_u64()
+}
+
+priv fn is_synced(status: RepoStatus) -> bool {
+    status.branches.all({ branch => branch.state == PushState.UpToDate })
+}
+
+/// Orders output: 0 for missing or uncommitted work, 1 for unsynced branches, 2 for everything else.
+priv fn attention_group(status: RepoStatus) -> u64 {
+    if status.missing || status.uncommitted_count > 0 {
+        0
+    } else if !is_synced(status) {
+        1
+    } else {
+        2
+    }
+}
+
+/// Formats one repository status line with aligned name, branch/sync markers (`A`/`B`/`D`/`N`/`S`, `*`), and Weld repo tags.
+priv fn format_status(status: RepoStatus, name_width: u64, now_unix: u64) -> str {
+    let details: Vec<str> = []
+    if status.missing {
+        details.push("missing")
+    }
+    if status.uncommitted_count > 0 {
+        details.push("${status.uncommitted_count} files")
+    }
+    for branch in status.branches {
+        let marker = if branch.active { "*" } else { "" }
+        match branch.state {
+            .Ahead => details.push("A $marker${branch.name}")
+            .Behind => details.push("B $marker${branch.name}")
+            .Diverged => details.push("D $marker${branch.name}")
+            .NoRemote => details.push("N $marker${branch.name}")
+            .UpToDate => {
+                if branch.active {
+                    details.push("*${branch.name}")
+                }
+            }
+        }
+    }
+    if attention_group(status) == 2 {
+        details.push(match status.last_fetch_unix {
+            .Some(fetch_unix) => "S ${format_age(fetch_unix, now_unix)}"
+            .None => "S"
+        })
+    }
+    let padding = " ".repeat(name_width - status.name.len())
+    let tags = if status.workspace_tags.is_empty() { "" } else { "  [${std.text.join(status.workspace_tags, ", ")}]" }
+    "${status.name}$padding  ${std.text.join(details, ", ")}$tags"
+}
+
+priv fn format_age(then_unix: u64, now_unix: u64) -> str {
+    let seconds = now_unix - std.num.min(then_unix, now_unix)
+    if seconds >= 86_400 {
+        "${seconds / 86_400}d"
+    } else if seconds >= 3_600 {
+        "${seconds / 3_600}h"
+    } else if seconds >= 60 {
+        "${seconds / 60}m"
+    } else {
+        "now"
+    }
+}

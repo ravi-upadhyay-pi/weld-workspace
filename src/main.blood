@@ -1,0 +1,31 @@
+namespace ww
+
+/// Runs the `ww` CLI against `args` in `exec` and returns the process exit status.
+/// Accepting an explicit `ExecEnv` lets integration tests execute commands in isolated directories.
+pub fn run(
+    exec: ww.process.ExecEnv,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    // `cli.Usage` covers `--help`, `--version`, and parse errors; `cli.report` prints the message and returns its exit code.
+    let cmd = try {
+        ww.cli.parse_args(args)?
+    } catch {
+        u => return cli.report(u)
+    }
+    try {
+        ww.ops.execute(exec, cmd)?
+        0
+    } catch {
+        ww.error.WwError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            1
+        }
+    }
+}
+
+/// Binary entry point for `ww`.
+/// Declares the Blood capability effects required across workspace, Git, and filesystem operations.
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    run(ww.process.ExecEnv { cwd: "" }, args)
+}

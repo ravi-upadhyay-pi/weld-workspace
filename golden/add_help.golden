@@ -1,0 +1,12 @@
+Clone an existing repository and update workspace
+
+Usage: ww add [OPTIONS] <REPO_NAME>
+
+Arguments:
+  <REPO_NAME>  Repository name (cloned via SSH by default) or full Git URL
+
+Options:
+  -u, --user <USER>  GitHub owner/username (defaults to [gh] owner in weld-workspace.toml unless
+                     <REPO_NAME> is a URL)
+      --https        Use HTTPS instead of SSH (overrides [gh] protocol in weld-workspace.toml)
+  -h, --help         Print help

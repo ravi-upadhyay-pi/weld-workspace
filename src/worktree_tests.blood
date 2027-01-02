@@ -1,0 +1,38 @@
+namespace ww.worktree_tests
+
+test "is_same_or_descendant_paths_matches_exact_and_descendants" {
+    // Arrange: candidate paths covering exact match, trailing slash, nested child, sibling prefix, parent, and root.
+    let base = "/tmp/wt"
+
+    // Act: evaluate path relationships against base and root.
+    let matched = [
+        ww.workspace.is_same_or_descendant("/tmp/wt", base)
+        ww.workspace.is_same_or_descendant("/tmp/wt/", base)
+        ww.workspace.is_same_or_descendant("/tmp/wt/repo/sub", base)
+        ww.workspace.is_same_or_descendant("/tmp/wt", "/")
+    ]
+    let rejected = [
+        ww.workspace.is_same_or_descendant("/tmp/wt-2", base)
+        ww.workspace.is_same_or_descendant("/tmp", base)
+    ]
+
+    // Assert: only identical or descendant paths match.
+    assert matched == [true, true, true, true]
+    assert rejected == [false, false]
+}
+
+test "resolve_existing_or_ancestor_nonexistent_leaf_canonicalizes_ancestor" {
+    provide { std.sys.Host } {
+        // Arrange: temporary directory and a nonexistent nested path under it.
+        let tmp = std.r#test.TempDir.with_prefix("ww-wt-resolve-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let canonical_base = std.sys.Fs.resolve(tmp.path())?
+        let future_path = std.path.join(tmp.path(), "nested/new-wt")
+
+        // Act: resolve the nonexistent path via its nearest existing ancestor.
+        let resolved = ww.workspace.resolve_existing_or_ancestor(future_path)
+
+        // Assert: existing ancestor is canonicalized and remaining segments are preserved.
+        assert resolved == std.path.join(canonical_base, "nested/new-wt")
+    }
+}

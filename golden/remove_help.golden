@@ -1,0 +1,10 @@
+Remove a repository from workspace
+
+Usage: ww remove [OPTIONS] <REPO_NAME>
+
+Arguments:
+  <REPO_NAME>  Repository name to remove from workspace
+
+Options:
+  -f, --force  Remove even if that discards work
+  -h, --help   Print help

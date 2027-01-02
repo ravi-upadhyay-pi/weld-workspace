@@ -1,0 +1,18 @@
+# Runs Weld build, tests, and Blood lint on PRs and pushes to main.
+name: Presubmit
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  weld:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ravi-upadhyay-pi/setup-ci/weld@weld-v0.4.0
+        env:
+          POST_JOB_STATUS: ${{ job.status }}
+      - name: Build and test with Weld
+        run: |
+          weld build //...
+          weld test //...

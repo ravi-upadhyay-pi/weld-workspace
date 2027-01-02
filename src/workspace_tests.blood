@@ -1,0 +1,188 @@
+namespace ww.workspace_tests
+
+test "format_config and parse_config round-trip vcs modes and ignore comments" {
+    let default_cfg = ww.workspace.WorkspaceConfig {}
+    assert ww.workspace.format_config(default_cfg) == "vcs = \"git\"\n"
+    assert ww.workspace.parse_config("vcs = \"git\"\n") == ww.workspace.WorkspaceConfig { vcs: "git" }
+    assert ww.workspace.parse_config("vcs = \"but\" # gitbutler mode\n") == ww.workspace.WorkspaceConfig { vcs: "but" }
+    assert ww.workspace.parse_config("  # comment\nother = \"ignored\"\nvcs = 'but'\n") == ww.workspace.WorkspaceConfig { vcs: "but" }
+    assert ww.workspace.parse_config("") == ww.workspace.WorkspaceConfig { vcs: "git" }
+}
+
+test "format_config and parse_config round-trip linked worktree metadata and registry" {
+    let wt_cfg = ww.workspace.WorkspaceConfig {
+        vcs: "but"
+        parent: .Some("/tmp/primary ws/root")
+        worktree: .Some("feat-auth")
+    }
+    assert ww.workspace.is_worktree(wt_cfg)
+    let wt_text = ww.workspace.format_config(wt_cfg)
+    assert wt_text == "vcs = \"but\"\nparent = \"/tmp/primary ws/root\"\nworktree = \"feat-auth\"\n"
+    assert ww.workspace.parse_config(wt_text) == wt_cfg
+
+    let primary_cfg = ww.workspace.WorkspaceConfig {
+        vcs: "git"
+        worktrees: [
+            ww.workspace.WorktreeEntry { name: "zeta", path: "/tmp/wt/zeta" }
+            ww.workspace.WorktreeEntry { name: "alpha.1", path: "/tmp/wt/a \"quoted\"\\dir" }
+        ]
+    }
+    assert !ww.workspace.is_worktree(primary_cfg)
+    let primary_text = ww.workspace.format_config(primary_cfg)
+    assert primary_text.contains("[worktrees]\n")
+    assert primary_text.contains("\"alpha.1\" = \"/tmp/wt/a \\\"quoted\\\"\\\\dir\"\n")
+    assert primary_text.contains("zeta = \"/tmp/wt/zeta\"\n")
+
+    let parsed = ww.workspace.parse_config(primary_text)
+    assert parsed == ww.workspace.WorkspaceConfig {
+        vcs: "git"
+        worktrees: [
+            ww.workspace.WorktreeEntry { name: "alpha.1", path: "/tmp/wt/a \"quoted\"\\dir" }
+            ww.workspace.WorktreeEntry { name: "zeta", path: "/tmp/wt/zeta" }
+        ]
+    }
+
+    // Unknown sections must not override top-level fields or pollute [worktrees].
+    let noisy = """
+    vcs = "but"
+
+    [other]
+    vcs = "git"
+    ghost = "/tmp/ghost"
+
+    [worktrees]
+    feat = "/tmp/feat-old" # overwritten below
+    feat = '/tmp/feat-new'
+    """
+    assert ww.workspace.parse_config(noisy) == ww.workspace.WorkspaceConfig {
+        vcs: "but"
+        worktrees: [ww.workspace.WorktreeEntry { name: "feat", path: "/tmp/feat-new" }]
+    }
+}
+
+test "format_config and parse_config round-trip branches and gh section" {
+    // Arrange: config with main_branch, ws_branch, and all [gh] fields populated.
+    let cfg = ww.workspace.WorkspaceConfig {
+        vcs: "but"
+        main_branch: .Some("trunk")
+        ws_branch: .Some("dev")
+        gh: ww.workspace.GhConfig {
+            owner: .Some("alice")
+            visibility: .Some("private")
+            protocol: .Some("ssh")
+            license: .Some("Apache-2.0")
+            template: .Some("repo-template")
+            host: .Some("github.example.com")
+        }
+        worktrees: [ww.workspace.WorktreeEntry { name: "wt1", path: "/tmp/wt1" }]
+    }
+
+    // Act: format to TOML and parse back.
+    let text = ww.workspace.format_config(cfg)
+    let parsed = ww.workspace.parse_config(text)
+
+    // Assert: output contains expected sections in order and round-trips identically.
+    assert !ww.workspace.is_empty_gh(cfg.gh)
+    let expected = """
+    vcs = "but"
+    main_branch = "trunk"
+    ws_branch = "dev"
+
+    [gh]
+    owner = "alice"
+    visibility = "private"
+    protocol = "ssh"
+    license = "Apache-2.0"
+    template = "repo-template"
+    host = "github.example.com"
+
+    [worktrees]
+    wt1 = "/tmp/wt1"
+    """
+    assert text == "$expected\n"
+    assert parsed == cfg
+}
+
+test "format_config_empty_gh_section_omits_gh_header" {
+    // Arrange: config with main_branch set and all [gh] fields unset.
+    let cfg = ww.workspace.WorkspaceConfig {
+        vcs: "git"
+        main_branch: .Some("main")
+    }
+
+    // Act: format and re-parse.
+    let text = ww.workspace.format_config(cfg)
+    let parsed = ww.workspace.parse_config(text)
+
+    // Assert: [gh] section is omitted when empty and round-trips cleanly.
+    assert ww.workspace.is_empty_gh(cfg.gh)
+    assert !text.contains("[gh]")
+    assert text == "vcs = \"git\"\nmain_branch = \"main\"\n"
+    assert parsed == cfg
+}
+
+test "parse_config_unknown_and_commented_gh_keys_ignores_noise" {
+    // Arrange: TOML with comments, empty values, and unknown keys inside [gh].
+    let raw = """
+    vcs = "git"
+    ws_branch = "ws-dev" # active checkout branch
+
+    [gh]
+    owner = 'acme'
+    license = ""
+    unknown_key = "skip"
+
+    [other]
+    owner = "wrong"
+    main_branch = "wrong"
+    """
+
+    // Act: parse config content.
+    let parsed = ww.workspace.parse_config(raw)
+
+    // Assert: only known non-empty fields from their proper sections are populated.
+    assert parsed == ww.workspace.WorkspaceConfig {
+        vcs: "git"
+        ws_branch: .Some("ws-dev")
+        gh: ww.workspace.GhConfig { owner: .Some("acme") }
+    }
+}
+
+test "find_workspace_root walks upward to nearest weld-workspace.toml" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ww-find-root-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let ws = std.path.join(base, "my-ws")
+        let nested = std.path.join(ws, "repo-a/src/sub")
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.Fs.make_dir_all(std.path.join(ws, "repo-a/.git"))?
+
+        assert ww.workspace.find_workspace_root(nested) is .None
+
+        ww.workspace.write_config(ws, ww.workspace.WorkspaceConfig { vcs: "git" })?
+        assert ww.workspace.find_workspace_root(ws) == .Some(ws.clone())
+        assert ww.workspace.find_workspace_root(nested) == .Some(ws.clone())
+        assert ww.workspace.find_workspace_root(base) is .None
+    }
+}
+
+test "list_child_git_repos finds directories with .git dirs or files and ignores others" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ww-list-repos-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // Plain clone (.git directory) and linked worktree (.git file).
+        std.sys.Fs.make_dir_all(std.path.join(root, "zeta/.git"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "alpha"))?
+        std.sys.write_text(std.path.join(root, "alpha/.git"), "gitdir: /elsewhere\n")?
+
+        // Non-repo directory, hidden repo directory, and regular file should be skipped.
+        std.sys.Fs.make_dir_all(std.path.join(root, "docs"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".hidden/.git"))?
+        std.sys.write_text(std.path.join(root, "weld-workspace.toml"), "vcs = \"git\"\n")?
+
+        assert ww.workspace.list_child_git_repos(root)? == ["alpha", "zeta"]
+    }
+}

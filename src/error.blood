@@ -1,0 +1,18 @@
+namespace ww.error
+
+/// Error returned by weld-workspace commands and file/process operations.
+/// Propagated across `ww` functions via Blood's `fails { WwError }` effect.
+@derive(Eq, Show)
+pub struct WwError {
+    pub message: str
+}
+
+/// Builds a `WwError` with the given message.
+pub fn msg(message: str) -> WwError {
+    WwError { message: message.clone() }
+}
+
+/// Wraps a `std.sys.IoError` with human-readable context.
+pub fn from_io(context: str, err: std.sys.IoError) -> WwError {
+    WwError { message: "$context: $err" }
+}

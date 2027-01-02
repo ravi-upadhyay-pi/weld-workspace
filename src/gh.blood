@@ -1,0 +1,818 @@
+namespace ww.gh
+
+/// Default Git remote protocol when neither CLI flags nor `[gh] protocol` specify one.
+pub const DEFAULT_PROTOCOL: str = "ssh"
+priv const DEFAULT_HOST: str = "github.com"
+priv const DEFAULT_VISIBILITY: str = "private"
+priv const DEFAULT_MAIN_BRANCH: str = "main"
+
+/// Template substitution values applied to UTF-8 files copied from a local template directory.
+pub struct TemplateVars {
+    pub repo_name: str
+    pub owner: str
+    pub main_branch: str
+}
+
+/// Parameters for scanning sibling `WELD` files for stale references after a rename.
+pub struct StaleRefQuery {
+    pub root: str
+    pub skip_repo: str
+    pub old_url: str
+    pub owner: str
+    pub old_repo: str
+}
+
+/// Parsed components of a GitHub-style Git remote URL.
+@derive(Eq, Show)
+pub struct RemoteInfo {
+    pub host: str
+    pub owner: str
+    pub repo: str
+    pub protocol: str
+}
+
+/// Resolved template source for `ww gh add`.
+priv enum TemplateSource {
+    None
+    Local { path: str, label: str }
+    Remote { slug: str }
+}
+
+/// Resolved parameters for creating a new repository via `ww gh add`.
+priv struct AddPlan {
+    name: str
+    owner: str
+    visibility: str
+    protocol: str
+    host: str
+    main_branch: str
+    explicit_main_branch: bool
+    desc: Option<str>
+    license: Option<str>
+    pass_license: bool
+    template: TemplateSource
+    weld: bool
+    use_but: bool
+}
+
+/// Dispatches `ww gh` subcommands (`add`, `remove`, `rename`).
+pub fn execute(
+    exec: ww.process.ExecEnv,
+    command: ww.cli.GhCommand,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
+    require_gh(exec)?
+    let caller_cwd = ww.workspace.resolve_path(if exec.cwd.is_empty() { "." } else { exec.cwd })?
+    let (workspace, config) = ww.ops.workspace_with_config(exec)?
+    if ww.workspace.is_worktree(config) {
+        fail ww.error.msg("This command must be run from the primary ww workspace, not inside a linked worktree.")
+    }
+    match command {
+        .Add { options } => add_repo(workspace, caller_cwd, config, options)?
+        .Remove { repo, owner, force, yes } => remove_repo(workspace, config, repo, owner, force, yes)?
+        .Rename { old_name, new_name, owner } => rename_repo(workspace, config, old_name, new_name, owner)?
+    }
+}
+
+/// Validates and returns a supported repository visibility (`"private"`, `"public"`, or `"internal"`).
+pub fn normalize_visibility(raw: str) -> str fails { ww.error.WwError } {
+    let trimmed = raw.trim()
+    match trimmed {
+        "private" | "public" | "internal" => trimmed.clone()
+        _ => fail ww.error.msg("invalid GitHub visibility '$raw' (expected private, public, or internal)")
+    }
+}
+
+/// Validates and returns a supported clone protocol (`"ssh"` or `"https"`).
+pub fn normalize_protocol(raw: str) -> str fails { ww.error.WwError } {
+    let trimmed = raw.trim()
+    match trimmed {
+        "ssh" | "https" => trimmed.clone()
+        _ => fail ww.error.msg("invalid GitHub protocol '$raw' (expected ssh or https)")
+    }
+}
+
+/// Returns the configured GitHub hostname or `"github.com"` when unset or empty.
+pub fn effective_host(host: Option<str>) -> str {
+    match host {
+        .Some(value) => {
+            let trimmed = value.trim()
+            if trimmed.is_empty() { DEFAULT_HOST } else { trimmed.clone() }
+        }
+        .None => DEFAULT_HOST
+    }
+}
+
+/// Formats an SSH or HTTPS Git remote URL from `remote`.
+pub fn remote_url(remote: RemoteInfo) -> str {
+    if remote.protocol == "https" {
+        "https://${remote.host}/${remote.owner}/${remote.repo}.git"
+    } else {
+        "git@${remote.host}:${remote.owner}/${remote.repo}.git"
+    }
+}
+
+/// Parses SSH (`git@host:owner/repo[.git]`, `ssh://git@host[:port]/owner/repo[.git]`) or HTTP(S) Git remote URLs.
+pub fn parse_remote_url(raw_url: str) -> Option<RemoteInfo> {
+    let trimmed = ww.workspace.strip_trailing_slashes(raw_url.trim())
+    if trimmed.is_empty() {
+        return .None
+    }
+    if (try std.text.strip_prefix(trimmed, "https://")) is .Ok(rest) {
+        return parse_host_and_slug(rest, "https")
+    }
+    if (try std.text.strip_prefix(trimmed, "http://")) is .Ok(rest) {
+        return parse_host_and_slug(rest, "https")
+    }
+    if (try std.text.strip_prefix(trimmed, "ssh://")) is .Ok(rest) {
+        return parse_host_and_slug(rest, "ssh")
+    }
+    if trimmed.starts_with("/") || trimmed.starts_with("./") || trimmed.starts_with("../") || trimmed.starts_with("file://") {
+        return .None
+    }
+    let .Ok(colon) = (try trimmed.find(":")) else {
+        return .None
+    }
+    let raw_authority = trimmed[0..colon].clone()
+    if raw_authority.contains("/") || ww.workspace.has_ascii_whitespace(raw_authority) {
+        return .None
+    }
+    let raw_path = trimmed[(colon + 1)..trimmed.len()].clone()
+    let path_part = std.text.strip_prefix(raw_path, "/") ?? raw_path
+    build_remote_info(strip_url_user(raw_authority), path_part, "ssh")
+}
+
+/// Replaces `{{REPO_NAME}}`, `{{OWNER}}`, and `{{MAIN_BRANCH}}` placeholders in template text.
+pub fn substitute_template_tokens(text: str, vars: TemplateVars) -> str {
+    text
+        .replace("{{REPO_NAME}}", vars.repo_name)
+        .replace("{{OWNER}}", vars.owner)
+        .replace("{{MAIN_BRANCH}}", vars.main_branch)
+}
+
+/// Lists sibling workspace repositories whose `WELD` file references the old remote URL or `owner/old_repo` slug.
+pub fn find_stale_weld_refs(
+    query: StaleRefQuery,
+) -> Vec<str> needs { std.sys.Fs } fails { ww.error.WwError } {
+    let url_base = strip_git_suffix(ww.workspace.strip_trailing_slashes(query.old_url.trim()))
+    let slug = if !query.owner.is_empty() && !query.old_repo.is_empty() { "${query.owner}/${query.old_repo}" } else { "" }
+    let matches: Vec<str> = []
+    for repo in ww.workspace.list_child_git_repos(query.root)? {
+        if repo == query.skip_repo {
+            continue
+        }
+        let manifest = std.path.join(std.path.join(query.root, repo), "WELD")
+        if !ww.workspace.path_exists(manifest) {
+            continue
+        }
+        let content = ww.workspace.read_text_or_empty(manifest)?
+        if content_has_stale_ref(content, url_base, slug) {
+            matches.push(repo.clone())
+        }
+    }
+    matches
+}
+
+priv fn add_repo(
+    workspace: ww.process.ExecEnv,
+    caller_cwd: str,
+    config: ww.workspace.WorkspaceConfig,
+    options: ww.cli.GhAddOptions,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
+    ww.ops.require_absent(workspace, options.name)?
+    let plan = resolve_add_plan(workspace.cwd, caller_cwd, config, options)?
+    if needs_weld_binary(plan) {
+        ww.weld.require_weld(workspace)?
+    }
+    if plan.use_but {
+        ww.gitbutler.require_but(workspace)?
+    }
+    let gh_env = with_gh_host(workspace, .Some(plan.host.clone()))
+    let url = remote_url(RemoteInfo {
+        host: plan.host.clone()
+        owner: plan.owner.clone()
+        repo: plan.name.clone()
+        protocol: plan.protocol.clone()
+    })
+    create_github_repo(gh_env, plan)?
+    try {
+        bootstrap_local_repo(workspace, config, plan, url)?
+    } catch {
+        err => {
+            rollback_created_repo(workspace, workspace.path(plan.name), plan.name)
+            fail ww.error.msg("created GitHub repository '${plan.owner}/${plan.name}', but local setup failed: ${err.message}")
+        }
+    }
+    ww.ops.info_line("Success.")?
+}
+
+priv fn needs_weld_binary(plan: AddPlan) -> bool needs { std.sys.Fs } {
+    if plan.weld {
+        return true
+    }
+    match plan.template {
+        .Local { path, .. } => ww.workspace.path_exists(std.path.join(path, "WELD"))
+        .Remote { .. } | .None => false
+    }
+}
+
+priv fn create_github_repo(
+    gh_env: ww.process.ExecEnv,
+    plan: AddPlan,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
+    let args: Vec<str> = ["repo", "create", "${plan.owner}/${plan.name}", "--${plan.visibility}"]
+    match plan.template.clone() {
+        .Remote { slug } => {
+            args.push("--template")
+            args.push(slug.clone())
+            ww.ops.info_line("Creating GitHub repository '${plan.owner}/${plan.name}' from template '$slug'...")?
+        }
+        .Local { .. } | .None => ww.ops.info_line("Creating GitHub repository '${plan.owner}/${plan.name}'...")?
+    }
+    append_opt_flag(mut args, "--description", plan.desc)
+    if plan.pass_license {
+        append_opt_flag(mut args, "--license", plan.license)
+    }
+    let _ = ww.process.run(gh_env, "gh", args)?
+}
+
+priv fn bootstrap_local_repo(
+    workspace: ww.process.ExecEnv,
+    config: ww.workspace.WorkspaceConfig,
+    plan: AddPlan,
+    url: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
+    if plan.template is .Remote { .. } {
+        ww.ops.add_url(workspace, config, plan.name, url)?
+        return
+    }
+    let repo_exec = workspace.with_cwd(workspace.path(plan.name))
+    if plan.template is .None && !plan.weld {
+        ww.git.clone_repo(workspace, url, plan.name, plan.use_but)?
+        if plan.explicit_main_branch {
+            ensure_local_branch(repo_exec, plan.main_branch)?
+        }
+        ww.ops.finalize_added_repo(workspace, config, plan.name, plan.use_but)?
+        return
+    }
+    if plan.pass_license {
+        ww.git.clone_repo(workspace, url, plan.name, plan.use_but)?
+        ensure_local_branch(repo_exec, plan.main_branch)?
+    } else {
+        init_empty_repo(repo_exec, url, plan.main_branch, plan.use_but)?
+    }
+    let commit_msg = match plan.template.clone() {
+        .Local { path, label } => {
+            ww.ops.info_line("Copying template '$label' into '${plan.name}'...")?
+            copy_template_tree(
+                path,
+                repo_exec.cwd,
+                TemplateVars {
+                    repo_name: plan.name.clone()
+                    owner: plan.owner.clone()
+                    main_branch: plan.main_branch.clone()
+                },
+            )?
+            "Initial commit from template '$label'"
+        }
+        .Remote { .. } | .None => "Initialize Weld repository"
+    }
+    seed_weld_if_requested(repo_exec, plan.name, plan.weld)?
+    commit_and_push_if_changed(repo_exec, plan.main_branch, commit_msg)?
+    ww.ops.finalize_added_repo(workspace, config, plan.name, plan.use_but)?
+}
+
+priv fn rollback_created_repo(
+    workspace: ww.process.ExecEnv,
+    target_dir: str,
+    repo_name: str,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let _ = ww.ops.unwire(workspace.cwd, repo_name)?
+    } catch {
+        ww.error.WwError { message } => std.sys.Stdio.eprintln("warning: rollback unwire failed: $message")
+    }
+    if ww.workspace.path_exists(target_dir) {
+        try {
+            ww.workspace.remove_tree(target_dir)?
+        } catch {
+            ww.error.WwError { message } => std.sys.Stdio.eprintln("warning: rollback cleanup failed: $message")
+        }
+    }
+}
+
+priv fn remove_repo(
+    workspace: ww.process.ExecEnv,
+    config: ww.workspace.WorkspaceConfig,
+    repo_name: str,
+    cli_owner: Option<str>,
+    force: bool,
+    yes: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
+    let repo_dir = workspace.path(repo_name)
+    if !ww.workspace.is_git_repo(repo_dir) {
+        fail ww.error.msg("'$repo_name' is not a Git repository in this workspace.")
+    }
+    let origin = origin_url(workspace.with_cwd(repo_dir))
+    let remote = resolve_repo_remote(origin, config, repo_name, cli_owner)?
+    if !force {
+        let attached = attached_worktrees_for_repo(config, repo_name)
+        if !attached.is_empty() {
+            fail ww.error.msg("'$repo_name' is attached in workspace worktree(s): ${std.text.join(attached, ", ")}. Remove or detach them first, or pass --force.")
+        }
+        ww.ops.require_no_unsaved_work(workspace, repo_name, "ww gh remove --force --yes $repo_name")?
+    }
+    if !yes {
+        fail ww.error.msg("refusing to delete GitHub repository '${remote.owner}/${remote.repo}' without --yes")
+    }
+    let gh_env = with_gh_host(workspace, .Some(remote.host.clone()))
+    ww.ops.info_line("Deleting GitHub repository '${remote.owner}/${remote.repo}'...")?
+    let _ = ww.process.run(gh_env, "gh", ["repo", "delete", "${remote.owner}/${remote.repo}", "--yes"])?
+    ww.ops.remove_local(workspace, repo_name, true)?
+    ww.ops.info_line("Success.")?
+}
+
+priv fn rename_repo(
+    workspace: ww.process.ExecEnv,
+    config: ww.workspace.WorkspaceConfig,
+    old_name: str,
+    new_name: str,
+    cli_owner: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ww.error.WwError } {
+    let old_dir = workspace.path(old_name)
+    let new_dir = workspace.path(new_name)
+    if !ww.workspace.is_git_repo(old_dir) {
+        fail ww.error.msg("'$old_name' is not a Git repository in this workspace.")
+    }
+    ww.ops.require_absent(workspace, new_name)?
+    let attached = attached_worktrees_for_repo(config, old_name)
+    if !attached.is_empty() {
+        fail ww.error.msg("cannot rename '$old_name' while attached in workspace worktree(s): ${std.text.join(attached, ", ")}. Remove or detach those worktrees first.")
+    }
+    if ww.weld.is_repo(workspace.cwd, old_name) {
+        ww.weld.require_weld(workspace)?
+    }
+    let old_url = origin_url(workspace.with_cwd(old_dir))
+    let remote = resolve_repo_remote(old_url, config, old_name, cli_owner)?
+    let new_url = remote_url(RemoteInfo {
+        host: remote.host.clone()
+        owner: remote.owner.clone()
+        repo: new_name.clone()
+        protocol: remote.protocol.clone()
+    })
+    let gh_env = with_gh_host(workspace, .Some(remote.host.clone()))
+    ww.ops.info_line("Renaming GitHub repository '${remote.owner}/${remote.repo}' to '$new_name'...")?
+    let _ = ww.process.run(gh_env, "gh", ["repo", "rename", new_name.clone(), "--repo", "${remote.owner}/${remote.repo}", "--yes"])?
+    try {
+        std.sys.Fs.rename(old_dir, new_dir)?
+    } catch {
+        e => fail ww.error.from_io("failed to rename '$old_name' to '$new_name'", e)
+    }
+    let remote_args: Vec<str> = if old_url.is_empty() {
+        ["remote", "add", "origin", new_url.clone()]
+    } else {
+        ["remote", "set-url", "origin", new_url.clone()]
+    }
+    let _ = ww.process.run(workspace.with_cwd(new_dir), "git", remote_args)?
+    let _ = ww.ops.unwire(workspace.cwd, old_name)?
+    ww.ops.wire(workspace, workspace.cwd, new_name)?
+    let stale = find_stale_weld_refs(StaleRefQuery {
+        root: workspace.cwd.clone()
+        skip_repo: new_name.clone()
+        old_url
+        owner: remote.owner.clone()
+        old_repo: remote.repo.clone()
+    })?
+    if !stale.is_empty() {
+        std.sys.Stdio.eprintln("warning: sibling WELD file(s) may still reference '${remote.owner}/${remote.repo}': ${std.text.join(stale, ", ")}")
+    }
+    ww.ops.info_line("Success.")?
+}
+
+priv fn resolve_add_plan(
+    ws_root: str,
+    caller_cwd: str,
+    config: ww.workspace.WorkspaceConfig,
+    options: ww.cli.GhAddOptions,
+) -> AddPlan needs { std.sys.Fs } fails { ww.error.WwError } {
+    let owner = options.owner ?? config.gh.owner ?? fail ww.error.msg(
+        "missing GitHub owner: pass -u/--owner <owner> or set [gh] owner in weld-workspace.toml",
+    )
+    let visibility = normalize_visibility(options.visibility ?? config.gh.visibility ?? DEFAULT_VISIBILITY)?
+    let protocol = normalize_protocol(options.protocol ?? config.gh.protocol ?? DEFAULT_PROTOCOL)?
+    let main_branch = options.main_branch ?? config.main_branch ?? DEFAULT_MAIN_BRANCH
+    let raw_template: Option<str> = if options.no_template { .None } else { or_option(options.template, config.gh.template) }
+    let template = classify_template(ws_root, caller_cwd, raw_template)?
+    if options.weld && template is .Remote { .. } {
+        fail ww.error.msg("--weld cannot be combined with a remote GitHub template")
+    }
+    let license = or_option(options.license, config.gh.license)
+    let pass_license = match template.clone() {
+        .Local { path, label } => {
+            let abs_template = ww.workspace.resolve_path(path)?
+            let abs_target = ww.workspace.resolve_existing_or_ancestor(std.path.join(ws_root, options.name))
+            if ww.workspace.is_same_or_descendant(abs_target, abs_template) {
+                fail ww.error.msg("template directory '$label' cannot contain target directory '${options.name}'.")
+            }
+            license is .Some(_) && !ww.workspace.path_exists(std.path.join(path, "LICENSE"))
+        }
+        .Remote { .. } => false
+        .None => license is .Some(_)
+    }
+    AddPlan {
+        name: options.name.clone()
+        owner: owner.clone()
+        visibility
+        protocol
+        host: effective_host(config.gh.host)
+        main_branch: main_branch.clone()
+        explicit_main_branch: options.main_branch is .Some(_) || config.main_branch is .Some(_)
+        desc: options.desc.clone()
+        license
+        pass_license
+        template
+        weld: options.weld
+        use_but: config.vcs == "but"
+    }
+}
+
+priv fn or_option(primary: Option<str>, fallback: Option<str>) -> Option<str> {
+    if primary is .Some(value) { .Some(value.clone()) } else { fallback.clone() }
+}
+
+priv fn classify_template(
+    ws_root: str,
+    caller_cwd: str,
+    raw_template: Option<str>,
+) -> TemplateSource needs { std.sys.Fs } fails { ww.error.WwError } {
+    let .Some(spec) = raw_template else {
+        return .None
+    }
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if std.path.is_abs(trimmed) {
+        if is_dir(trimmed) {
+            return .Local { path: trimmed.clone(), label: trimmed }
+        }
+        fail ww.error.msg("template '$trimmed' not found as a local directory")
+    }
+    let ws_candidate = std.path.join(ws_root, trimmed)
+    if is_dir(ws_candidate) {
+        return .Local { path: ws_candidate, label: trimmed }
+    }
+    let caller_candidate = std.path.join(caller_cwd, trimmed)
+    if is_dir(caller_candidate) {
+        return .Local { path: caller_candidate, label: trimmed }
+    }
+    if is_remote_template_slug(trimmed) {
+        return .Remote { slug: trimmed }
+    }
+    fail ww.error.msg("template '$trimmed' not found as a local directory (and is not an 'owner/repo' GitHub template)")
+}
+
+priv fn is_remote_template_slug(value: str) -> bool {
+    if value.starts_with("./") || value.starts_with("../") || ww.workspace.has_ascii_whitespace(value) {
+        return false
+    }
+    let .Ok(slash) = (try value.find("/")) else {
+        return false
+    }
+    let owner = value[0..slash].clone()
+    let repo = value[(slash + 1)..value.len()].clone()
+    !owner.is_empty() && !repo.is_empty() && !repo.contains("/")
+}
+
+priv fn origin_url(
+    repo_exec: ww.process.ExecEnv,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // Read the raw config entry so `url.<base>.insteadOf` rewrites do not hide the GitHub host or protocol.
+    (ww.process.try_run(repo_exec, "git", ["config", "--get", "remote.origin.url"]) ?? "").trim()
+}
+
+priv fn resolve_repo_remote(
+    raw_url: str,
+    config: ww.workspace.WorkspaceConfig,
+    repo_name: str,
+    cli_owner: Option<str>,
+) -> RemoteInfo fails { ww.error.WwError } {
+    if !raw_url.is_empty() {
+        if parse_remote_url(raw_url) is .Some(info) {
+            return info
+        }
+    }
+    let owner = cli_owner ?? config.gh.owner ?? fail ww.error.msg(
+        "could not determine GitHub owner for '$repo_name' from origin URL; pass -u/--owner <owner> or set [gh] owner in weld-workspace.toml",
+    )
+    let protocol = normalize_protocol(config.gh.protocol ?? DEFAULT_PROTOCOL)?
+    RemoteInfo { host: effective_host(config.gh.host), owner: owner.clone(), repo: repo_name.clone(), protocol }
+}
+
+priv fn attached_worktrees_for_repo(config: ww.workspace.WorkspaceConfig, repo_name: str) -> Vec<str> needs { std.sys.Fs } {
+    let attached: Vec<str> = []
+    for entry in config.worktrees {
+        if ww.workspace.is_git_repo(std.path.join(entry.path, repo_name)) {
+            attached.push(entry.name.clone())
+        }
+    }
+    attached
+}
+
+priv fn init_empty_repo(
+    repo_exec: ww.process.ExecEnv,
+    url: str,
+    main_branch: str,
+    use_but: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    ww.workspace.create_dir(repo_exec.cwd)?
+    let init_args = ww.git.ref_format_args(use_but)
+    init_args.push("init")
+    init_args.push("-b")
+    init_args.push(main_branch.clone())
+    let _ = ww.process.run(repo_exec, "git", init_args)?
+    let _ = ww.process.run(repo_exec, "git", ["remote", "add", "origin", url.clone()])?
+}
+
+priv fn seed_weld_if_requested(
+    repo_exec: ww.process.ExecEnv,
+    repo_name: str,
+    weld: bool,
+) needs { std.sys.Fs } fails { ww.error.WwError } {
+    let manifest_path = repo_exec.path("WELD")
+    if !weld || ww.workspace.path_exists(manifest_path) {
+        return
+    }
+    let weld_name = ww.workspace.sanitize_name(repo_name, "_", "repo")
+    ww.workspace.write_text(manifest_path, "repo(name = ${ww.workspace.format_toml_str(weld_name)})\n")?
+}
+
+priv fn ensure_local_branch(
+    repo_exec: ww.process.ExecEnv,
+    branch: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    if ww.git.current_branch(repo_exec) == branch {
+        return
+    }
+    if ww.git.ref_resolves_to_commit(repo_exec, "HEAD") {
+        let _ = ww.process.run(repo_exec, "git", ["checkout", "-B", branch.clone()])?
+    } else {
+        let _ = ww.process.run(repo_exec, "git", ["symbolic-ref", "HEAD", "refs/heads/$branch"])?
+    }
+}
+
+priv fn commit_and_push_if_changed(
+    repo_exec: ww.process.ExecEnv,
+    main_branch: str,
+    message: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    let _ = ww.process.run(repo_exec, "git", ["add", "-A"])?
+    let pending = ww.process.run(repo_exec, "git", ["status", "--porcelain"])?.trim()
+    if !pending.is_empty() {
+        let _ = ww.process.run(repo_exec, "git", ["commit", "-m", message.clone()])?
+    }
+    if ww.git.ref_resolves_to_commit(repo_exec, "HEAD") {
+        let _ = ww.process.run(repo_exec, "git", ["push", "-u", "origin", main_branch.clone()])?
+        let _ = ww.process.run(repo_exec, "git", ["remote", "set-head", "origin", main_branch.clone()])?
+    }
+}
+
+priv fn copy_template_tree(
+    src_dir: str,
+    dst_dir: str,
+    vars: TemplateVars,
+) needs { std.sys.Fs } fails { ww.error.WwError } {
+    let entries = try {
+        std.sys.Fs.list(src_dir)?
+    } catch {
+        e => fail ww.error.from_io("failed to list template directory '$src_dir'", e)
+    }
+    for entry in entries {
+        if should_skip_template_entry(entry.name) {
+            continue
+        }
+        let src = std.path.join(src_dir, entry.name)
+        let dst = std.path.join(dst_dir, entry.name)
+        match entry.kind {
+            .Dir => {
+                if !ww.workspace.path_exists(dst) {
+                    ww.workspace.create_dir(dst)?
+                }
+                copy_template_tree(src, dst, vars)?
+            }
+            .Symlink => {
+                try {
+                    if ww.workspace.path_exists(dst) {
+                        std.sys.Fs.remove(dst)?
+                    }
+                    let link_target = std.sys.Fs.read_link(src)?
+                    std.sys.Fs.symlink(link_target, dst)?
+                } catch {
+                    e => fail ww.error.from_io("failed to copy template symlink '$src'", e)
+                }
+            }
+            .File => copy_template_file(src, dst, vars)?
+            .Other => ()
+        }
+    }
+}
+
+priv fn copy_template_file(
+    src: str,
+    dst: str,
+    vars: TemplateVars,
+) needs { std.sys.Fs } fails { ww.error.WwError } {
+    let mode = file_mode(src)?
+    let raw = try {
+        std.sys.Fs.read(src)?
+    } catch {
+        e => fail ww.error.from_io("failed to read template file '$src'", e)
+    }
+    let data = match (try std.text.from_utf8_slice(raw)) {
+        .Ok(text) => {
+            if has_template_token(text) {
+                std.bytes.of_str(substitute_template_tokens(text, vars))
+            } else {
+                raw
+            }
+        }
+        .Err(_) => raw
+    }
+    write_file_with_mode(dst, data, mode)?
+}
+
+priv fn file_mode(path: str) -> u32 needs { std.sys.Fs } fails { ww.error.WwError } {
+    let stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail ww.error.from_io("failed to stat '$path'", e)
+    }
+    if stat.mode == 0u16 {
+        0o644
+    } else {
+        stat.mode.to_u32() & 0o777
+    }
+}
+
+priv fn write_file_with_mode(
+    path: str,
+    data: Vec<u8>,
+    mode: u32,
+) needs { std.sys.Fs } fails { ww.error.WwError } {
+    try {
+        if ww.workspace.path_exists(path) {
+            std.sys.Fs.remove(path)?
+        }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+        let write_result = try std.sys.Fs.write_all(fd, data)
+        match write_result {
+            .Ok(_) => std.sys.Fs.close(move fd)?
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move fd)
+                fail err
+            }
+        }
+    } catch {
+        e => fail ww.error.from_io("failed to write '$path'", e)
+    }
+}
+
+priv fn has_template_token(text: str) -> bool {
+    text.contains("{{REPO_NAME}}") || text.contains("{{OWNER}}") || text.contains("{{MAIN_BRANCH}}")
+}
+
+priv fn should_skip_template_entry(name: str) -> bool {
+    name == ".git"
+        || name == "weld-out"
+        || name == "buck-out"
+        || name == ".weld.local"
+        || name == ".weld-ci"
+        || name == ".blood"
+}
+
+priv fn require_gh(
+    exec: ww.process.ExecEnv,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ww.error.WwError } {
+    if ww.process.try_run(exec, "gh", ["--version"]) is .None {
+        fail ww.error.msg("gh CLI not found on PATH; install GitHub CLI and run 'gh auth login'")
+    }
+}
+
+priv fn with_gh_host(exec: ww.process.ExecEnv, host: Option<str>) -> ww.process.ExecEnv {
+    let .Some(raw) = host else {
+        return exec.clone()
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return exec.clone()
+    }
+    let out = exec.clone()
+    out.extra_env.push(ww.process.EnvVar { key: "GH_HOST", value: trimmed })
+    out
+}
+
+priv fn append_opt_flag(mut args: Vec<str>, flag: str, value: Option<str>) {
+    if value is .Some(text) && !text.is_empty() {
+        args.push(flag.clone())
+        args.push(text.clone())
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind == std.sys.FileKind.Dir
+        .Err(_) => false
+    }
+}
+
+priv fn parse_host_and_slug(rest: str, protocol: str) -> Option<RemoteInfo> {
+    let .Ok(slash) = (try rest.find("/")) else {
+        return .None
+    }
+    let authority = rest[0..slash].clone()
+    let path_part = rest[(slash + 1)..rest.len()].clone()
+    let .Some(host) = strip_url_port(strip_url_user(authority)) else {
+        return .None
+    }
+    build_remote_info(host, path_part, protocol)
+}
+
+priv fn build_remote_info(raw_host: str, raw_path: str, protocol: str) -> Option<RemoteInfo> {
+    let host = raw_host.trim()
+    let cleaned_path = strip_git_suffix(ww.workspace.strip_trailing_slashes(raw_path.trim()))
+    if host.is_empty() || host.contains("/") || ww.workspace.has_ascii_whitespace(host) || cleaned_path.is_empty() {
+        return .None
+    }
+    let .Ok(slash) = (try cleaned_path.find("/")) else {
+        return .None
+    }
+    let owner = cleaned_path[0..slash].trim()
+    let repo = cleaned_path[(slash + 1)..cleaned_path.len()].trim()
+    if owner.is_empty() || repo.is_empty() || repo.contains("/") {
+        return .None
+    }
+    .Some(RemoteInfo { host, owner, repo, protocol: protocol.clone() })
+}
+
+priv fn strip_url_user(value: str) -> str {
+    let start = std.text.rskip_bytes(value, value.len(), { b => b != '@' })
+    if start == 0 { value.clone() } else { value[start..value.len()].clone() }
+}
+
+priv fn strip_url_port(authority: str) -> Option<str> {
+    let .Ok(colon) = (try authority.find(":")) else {
+        return .Some(authority.clone())
+    }
+    let host = authority[0..colon].clone()
+    let port = authority[(colon + 1)..authority.len()].clone()
+    if port.is_empty() || !is_ascii_digits(port) {
+        return .None
+    }
+    .Some(move host)
+}
+
+priv fn is_ascii_digits(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_git_suffix(value: str) -> str {
+    std.text.strip_suffix(value, ".git") ?? value.clone()
+}
+
+priv fn content_has_stale_ref(content: str, url_base: str, slug: str) -> bool {
+    for line in content.lines() {
+        if !url_base.is_empty() && contains_ref_token(line, url_base) {
+            return true
+        }
+        if !slug.is_empty() && contains_ref_token(line, slug) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_ref_token(line: str, token: str) -> bool {
+    let offset: u64 = 0
+    while offset < line.len() {
+        let .Ok(idx) = (try line.find_from(token, offset)) else {
+            return false
+        }
+        let left_ok = idx == 0 || !is_slug_char(line.byte(idx - 1))
+        let end = idx + token.len()
+        let right_ok = end == line.len() || !is_slug_char(line.byte(end))
+        if left_ok && right_ok {
+            return true
+        }
+        offset = idx + 1
+    }
+    false
+}
+
+priv fn is_slug_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_'
+}

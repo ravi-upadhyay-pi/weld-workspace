@@ -1,0 +1,510 @@
+namespace ww.cli
+
+// Raw CLI schema derived by Blood's `@derive(cli.Command)`. Doc comments (`///`) on this
+// enum and its variants/fields become the rendered `--help` text; `parse_args` validates
+// and normalizes `Cli` into `Command`.
+/// Subcommands under `ww worktree` for managing linked multi-repo workspace worktrees.
+@derive(Eq, Show, cli.Command)
+pub enum WorktreeCli {
+    /// Set up a linked multi-repo workspace worktree
+    New {
+        /// Worktree name (defaults target directory to ../<NAME>)
+        @cli.Command(positional: true, value_name: "NAME")
+        name: str
+        /// Target directory path (defaults to ../<NAME>)
+        @cli.Command(value_name: "DIR")
+        path: Option<str>
+        /// Comma-separated subset of workspace repos to include (default: all)
+        @cli.Command(value_name: "REPOS")
+        repos: Vec<str>
+    }
+    /// Attach another repository from the primary workspace into this worktree
+    Add {
+        /// Repository name in the primary workspace to attach
+        @cli.Command(positional: true, value_name: "REPO")
+        repo: str
+    }
+    /// List registered workspace worktrees
+    List
+    /// Remove a registered workspace worktree
+    Remove {
+        /// Registered worktree name to remove
+        @cli.Command(positional: true, value_name: "NAME")
+        name: str
+        /// Remove even if attached repositories have unsaved work
+        @cli.Command(short: "f")
+        force: bool
+    }
+}
+
+/// Subcommands under `ww gh` for creating, deleting, and renaming GitHub repositories.
+@derive(Eq, Show, cli.Command)
+pub enum GhCli {
+    /// Create a new GitHub repository, clone it into this workspace, and optionally wire WELD
+    Add {
+        /// Repository name to create
+        @cli.Command(positional: true, value_name: "NAME")
+        name: str
+        /// GitHub owner or organization (defaults to [gh] owner in weld-workspace.toml)
+        @cli.Command(short: "u", value_name: "OWNER")
+        owner: Option<str>
+        /// Create a private repository
+        private: bool
+        /// Create a public repository
+        public: bool
+        /// Create an internal repository
+        internal: bool
+        /// Use HTTPS remote URLs
+        https: bool
+        /// Use SSH remote URLs
+        ssh: bool
+        /// Repository description
+        @cli.Command(value_name: "TEXT")
+        desc: Option<str>
+        /// SPDX license identifier for `gh repo create --license`
+        @cli.Command(value_name: "ID")
+        license: Option<str>
+        /// Template repo (local workspace directory/path or GitHub owner/repo)
+        @cli.Command(value_name: "SPEC")
+        template: Option<str>
+        /// Ignore any default template configured in weld-workspace.toml
+        no_template: bool
+        /// Primary branch name for the new repository (defaults to main_branch or "main")
+        @cli.Command(value_name: "BRANCH")
+        main_branch: Option<str>
+        /// Initialize a minimal WELD manifest if missing
+        weld: bool
+    }
+    /// Delete a repository from GitHub and remove it from this workspace
+    Remove {
+        /// Repository name in this workspace
+        @cli.Command(positional: true, value_name: "REPO")
+        repo: str
+        /// GitHub owner fallback when origin URL cannot be parsed
+        @cli.Command(short: "u", value_name: "OWNER")
+        owner: Option<str>
+        /// Remove even if the repo has unsaved work or is attached in a worktree
+        @cli.Command(short: "f")
+        force: bool
+        /// Confirm deletion of the remote GitHub repository
+        yes: bool
+    }
+    /// Rename a repository on GitHub, rename its local directory, and update WELD
+    Rename {
+        /// Current repository name in this workspace
+        @cli.Command(positional: true, value_name: "OLD")
+        old_name: str
+        /// New repository name
+        @cli.Command(positional: true, value_name: "NEW")
+        new_name: str
+        /// GitHub owner fallback when origin URL cannot be parsed
+        @cli.Command(short: "u", value_name: "OWNER")
+        owner: Option<str>
+    }
+}
+
+/// Workspace utilities for managing Git repositories in Weld workspaces
+@derive(Eq, Show, cli.Command)
+@cli.Command(
+    name: "ww",
+    version: "ww 0.1.0",
+    after_help: "Legend: A: ahead, B: behind, D: diverged, S: synced, N: new, *: active branch",
+)
+pub enum Cli {
+    /// Clone an existing repository and update workspace
+    Add {
+        /// Repository name (cloned via SSH by default) or full Git URL
+        @cli.Command(positional: true, value_name: "REPO_NAME")
+        target: str
+        /// GitHub owner/username (defaults to [gh] owner in weld-workspace.toml unless <REPO_NAME> is a URL)
+        @cli.Command(short: "u", value_name: "USER")
+        user: Option<str>
+        /// Use HTTPS instead of SSH (overrides [gh] protocol in weld-workspace.toml)
+        https: bool
+    }
+    /// Remove a repository from workspace
+    Remove {
+        /// Repository name to remove from workspace
+        @cli.Command(positional: true, value_name: "REPO_NAME")
+        repo_name: str
+        /// Remove even if that discards work
+        @cli.Command(short: "f")
+        force: bool
+    }
+    /// Show status of all git repos in workspace
+    Status {
+        /// Git remote name
+        @cli.Command(short: "r", default: "origin", value_name: "REMOTE")
+        remote: str
+    }
+    /// Initialize a new local workspace
+    Init {
+        /// Workspace directory name
+        @cli.Command(positional: true, value_name: "NAME")
+        name: str
+        /// Enable GitButler in repositories added to this workspace
+        but: bool
+        /// Default GitHub owner/organization written to [gh] owner in weld-workspace.toml
+        @cli.Command(value_name: "USER")
+        owner: Option<str>
+        /// Default GitHub repository visibility (private, public, or internal)
+        @cli.Command(value_name: "VISIBILITY")
+        visibility: Option<str>
+        /// Default GitHub clone protocol (ssh or https)
+        @cli.Command(value_name: "PROTOCOL")
+        protocol: Option<str>
+        /// Primary branch name for new repositories and worktree fallback
+        @cli.Command(value_name: "BRANCH")
+        main_branch: Option<str>
+        /// Branch checked out automatically when adding or attaching repos
+        @cli.Command(value_name: "BRANCH")
+        ws_branch: Option<str>
+        /// Default SPDX license identifier written to [gh] license in weld-workspace.toml
+        @cli.Command(value_name: "ID")
+        license: Option<str>
+        /// Default template repo (local dir or owner/repo) written to [gh] template
+        @cli.Command(value_name: "SPEC")
+        template: Option<str>
+        /// Default GitHub hostname written to [gh] host in weld-workspace.toml
+        @cli.Command(value_name: "HOST")
+        host: Option<str>
+    }
+    /// Manage multi-repo workspace worktrees
+    Worktree(WorktreeCli)
+    /// Manage GitHub repositories in this workspace
+    Gh(GhCli)
+    /// Print this message or the help of the given subcommand(s)
+    Help {
+        /// Subcommand path to print help for
+        @cli.Command(positional: true, value_name: "COMMAND")
+        command: Vec<str>
+    }
+}
+
+/// Resolved target source for `ww add`.
+@derive(Eq, Show)
+pub enum AddSource {
+    Url { url: str }
+    Repo { owner: Option<str>, https: bool }
+}
+
+/// Resolved `ww init` options.
+@derive(Eq, Show)
+pub struct InitOptions {
+    pub name: str
+    pub but: bool
+    pub main_branch: Option<str>
+    pub ws_branch: Option<str>
+    pub gh: ww.workspace.GhConfig
+}
+
+/// Resolved `ww gh add` options.
+@derive(Eq, Show)
+pub struct GhAddOptions {
+    pub name: str
+    pub owner: Option<str>
+    pub visibility: Option<str>
+    pub protocol: Option<str>
+    pub desc: Option<str>
+    pub license: Option<str>
+    pub template: Option<str>
+    pub no_template: bool
+    pub main_branch: Option<str>
+    pub weld: bool
+}
+
+/// Resolved `ww gh` subcommand.
+@derive(Eq, Show)
+pub enum GhCommand {
+    Add { options: GhAddOptions }
+    Remove { repo: str, owner: Option<str>, force: bool, yes: bool }
+    Rename { old_name: str, new_name: str, owner: Option<str> }
+}
+
+/// Resolved `ww worktree` subcommand.
+@derive(Eq, Show)
+pub enum WorktreeCommand {
+    New { name: str, path: Option<str>, repos: Option<Vec<str>> }
+    Add { repo: str }
+    List
+    Remove { name: str, force: bool }
+}
+
+/// Resolved CLI command for `ww`.
+@derive(Eq, Show)
+pub enum Command {
+    Add { repo_name: str, source: AddSource }
+    Remove { repo_name: str, force: bool }
+    Status { remote: str }
+    Init { options: InitOptions }
+    Worktree { command: WorktreeCommand }
+    Gh { command: GhCommand }
+}
+
+/// Returns the `cli.Spec` for `ww`, allowing `ww` with no subcommand to default to `status`.
+pub fn spec() -> cli.Spec {
+    cli.with_usage_lines(cli.describe<Cli>("ww"), ["ww [COMMAND]"])
+}
+
+/// Parses command-line arguments (excluding argv[0], matching `std.os.args()`).
+/// Help, version, and invalid-argument outcomes fail with `cli.Usage` for `cli.report`.
+pub fn parse_args(args: Vec<str>) -> Command fails { cli.Usage } {
+    // Handle bare `ww` before invoking `cli.parse_spec`, which otherwise requires a subcommand.
+    if args.is_empty() {
+        return .Status { remote: "origin" }
+    }
+    match cli.parse_spec<Cli>(spec(), args)? {
+        .Add { target, user, https } => resolve_add(target, user, https)?
+        .Remove { repo_name, force } => {
+            // Strip trailing slashes from shell tab-completed directory names.
+            let cleaned = ww.workspace.strip_trailing_slashes(repo_name)
+            if cleaned.is_empty() {
+                fail usage_error("missing required argument <REPO_NAME> for 'remove'")
+            }
+            .Remove { repo_name: move cleaned, force }
+        }
+        .Status { remote } => .Status { remote }
+        .Init { name, but, owner, visibility, protocol, main_branch, ws_branch, license, template, host } => {
+            let cleaned = ww.workspace.strip_trailing_slashes(name)
+            if cleaned.is_empty() {
+                fail usage_error("missing required argument <NAME> for 'init'")
+            }
+            let validated_visibility = validate_visibility_opt(visibility, "init")?
+            let validated_protocol = validate_protocol_opt(protocol, "init")?
+            .Init {
+                options: InitOptions {
+                    name: move cleaned
+                    but
+                    main_branch: validate_non_empty_opt(main_branch, "--main-branch", "init")?
+                    ws_branch: validate_non_empty_opt(ws_branch, "--ws-branch", "init")?
+                    gh: ww.workspace.GhConfig {
+                        owner: validate_non_empty_opt(owner, "--owner", "init")?
+                        visibility: validated_visibility
+                        protocol: validated_protocol
+                        license: validate_non_empty_opt(license, "--license", "init")?
+                        template: validate_non_empty_opt(template, "--template", "init")?
+                        host: validate_non_empty_opt(host, "--host", "init")?
+                    }
+                }
+            }
+        }
+        .Worktree(wt) => .Worktree { command: resolve_worktree(wt)? }
+        .Gh(gh) => .Gh { command: resolve_gh(gh)? }
+        .Help { command } => fail help_usage(command)
+    }
+}
+
+/// Validates and normalizes `ww worktree` subcommand arguments.
+priv fn resolve_worktree(wt: WorktreeCli) -> WorktreeCommand fails { cli.Usage } {
+    match wt {
+        .New { name, path, repos } => {
+            let cleaned_name = validate_single_name(name, "worktree name", "worktree new")?
+            let cleaned_path: Option<str> = match path {
+                .Some(raw) => {
+                    let trimmed = raw.trim()
+                    if trimmed.is_empty() {
+                        fail usage_error("invalid empty --path for 'worktree new'")
+                    }
+                    let stripped = if trimmed == "/" { trimmed.clone() } else { ww.workspace.strip_trailing_slashes(trimmed) }
+                    if stripped.is_empty() {
+                        fail usage_error("invalid empty --path for 'worktree new'")
+                    }
+                    .Some(move stripped)
+                }
+                .None => .None
+            }
+            let parsed_repos = parse_repo_list(repos)?
+            .New { name: move cleaned_name, path: move cleaned_path, repos: move parsed_repos }
+        }
+        .Add { repo } => {
+            let cleaned = validate_single_name(repo, "repository name", "worktree add")?
+            .Add { repo: move cleaned }
+        }
+        .List => .List
+        .Remove { name, force } => {
+            let cleaned = validate_single_name(name, "worktree name", "worktree remove")?
+            .Remove { name: move cleaned, force }
+        }
+    }
+}
+
+/// Splits comma-separated `--repos` arguments, trims whitespace and trailing slashes, and deduplicates while preserving order.
+priv fn parse_repo_list(raw_groups: Vec<str>) -> Option<Vec<str>> fails { cli.Usage } {
+    if raw_groups.is_empty() {
+        return .None
+    }
+    let unique: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for group in raw_groups {
+        for part in group.split(",") {
+            let cleaned = validate_single_name(part, "repository name in --repos", "worktree new")?
+            if seen.insert(cleaned.clone()) {
+                unique.push(move cleaned)
+            }
+        }
+    }
+    .Some(move unique)
+}
+
+/// Ensures `raw` is a single path segment (non-empty, not `.` or `..`, and free of slashes or whitespace).
+priv fn validate_single_name(raw: str, label: str, context: str) -> str fails { cli.Usage } {
+    let cleaned = ww.workspace.strip_trailing_slashes(raw.trim())
+    if cleaned.is_empty()
+        || cleaned == "."
+        || cleaned == ".."
+        || cleaned.contains("/")
+        || cleaned.contains("\\")
+        || ww.workspace.has_ascii_whitespace(cleaned)
+    {
+        fail usage_error("invalid $label '$raw' for '$context'")
+    }
+    cleaned
+}
+
+/// Validates and normalizes `ww gh` subcommand arguments.
+priv fn resolve_gh(gh: GhCli) -> GhCommand fails { cli.Usage } {
+    match gh {
+        .Add { name, owner, private, public, internal, https, ssh, desc, license, template, no_template, main_branch, weld } => {
+            let cleaned_name = validate_single_name(name, "repository name", "gh add")?
+            let vis_count: u64 = (if private { 1 } else { 0 }) + (if public { 1 } else { 0 }) + (if internal { 1 } else { 0 })
+            if vis_count > 1 {
+                fail usage_error("only one of --private, --public, or --internal may be passed to 'gh add'")
+            }
+            if https && ssh {
+                fail usage_error("cannot pass both --https and --ssh to 'gh add'")
+            }
+            if template is .Some(_) && no_template {
+                fail usage_error("cannot pass both --template and --no-template to 'gh add'")
+            }
+            let visibility: Option<str> = if private { .Some("private") } else if public { .Some("public") } else if internal { .Some("internal") } else { .None }
+            let protocol: Option<str> = if https { .Some("https") } else if ssh { .Some("ssh") } else { .None }
+            .Add {
+                options: GhAddOptions {
+                    name: move cleaned_name
+                    owner: validate_non_empty_opt(owner, "--owner", "gh add")?
+                    visibility
+                    protocol
+                    desc: desc.clone()
+                    license: validate_non_empty_opt(license, "--license", "gh add")?
+                    template: validate_non_empty_opt(template, "--template", "gh add")?
+                    no_template
+                    main_branch: validate_non_empty_opt(main_branch, "--main-branch", "gh add")?
+                    weld
+                }
+            }
+        }
+        .Remove { repo, owner, force, yes } => {
+            let cleaned = validate_single_name(repo, "repository name", "gh remove")?
+            .Remove {
+                repo: move cleaned
+                owner: validate_non_empty_opt(owner, "--owner", "gh remove")?
+                force
+                yes
+            }
+        }
+        .Rename { old_name, new_name, owner } => {
+            let cleaned_old = validate_single_name(old_name, "repository name", "gh rename")?
+            let cleaned_new = validate_single_name(new_name, "new repository name", "gh rename")?
+            .Rename {
+                old_name: move cleaned_old
+                new_name: move cleaned_new
+                owner: validate_non_empty_opt(owner, "--owner", "gh rename")?
+            }
+        }
+    }
+}
+
+priv fn validate_non_empty_opt(value: Option<str>, flag: str, context: str) -> Option<str> fails { cli.Usage } {
+    let .Some(raw) = value else {
+        return .None
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail usage_error("invalid empty $flag for '$context'")
+    }
+    .Some(move trimmed)
+}
+
+priv fn validate_visibility_opt(value: Option<str>, context: str) -> Option<str> fails { cli.Usage } {
+    let .Some(trimmed) = validate_non_empty_opt(value, "--visibility", context)? else {
+        return .None
+    }
+    let normalized = ww.gh.normalize_visibility(trimmed) catch {
+        ww.error.WwError { message } => fail usage_error(message)
+    }
+    .Some(move normalized)
+}
+
+priv fn validate_protocol_opt(value: Option<str>, context: str) -> Option<str> fails { cli.Usage } {
+    let .Some(trimmed) = validate_non_empty_opt(value, "--protocol", context)? else {
+        return .None
+    }
+    let normalized = ww.gh.normalize_protocol(trimmed) catch {
+        ww.error.WwError { message } => fail usage_error(message)
+    }
+    .Some(move normalized)
+}
+
+/// Normalizes `ww add` into a `Command.Add` preserving bare repo names so `[gh] owner` can be read from `weld-workspace.toml`.
+priv fn resolve_add(target: str, user: Option<str>, https: bool) -> Command fails { cli.Usage } {
+    let validated_user = validate_non_empty_opt(user, "--user", "add")?
+    let repo = ww.workspace.strip_trailing_slashes(target)
+    if repo.is_empty() {
+        fail usage_error("missing required argument <REPO_NAME> for 'add'")
+    }
+    if is_git_url(repo) {
+        let repo_name = repo_name_from_url(repo)
+        if repo_name.is_empty() {
+            fail usage_error("cannot derive repository name from '$repo'")
+        }
+        return .Add { repo_name: move repo_name, source: .Url { url: move repo } }
+    }
+    let cleaned_repo = validate_single_name(repo, "repository name", "add")?
+    .Add { repo_name: move cleaned_repo, source: .Repo { owner: move validated_user, https } }
+}
+
+/// Builds a `cli.Usage` outcome for `ww help [COMMAND...]`, or exit code 2 if any topic segment is unknown.
+priv fn help_usage(topic: Vec<str>) -> cli.Usage {
+    let s = spec()
+    let cmd_id = cli.ROOT_CMD
+    for name in topic {
+        let .Some(child_id) = s.find_child(cmd_id, name) else {
+            let err = cli.ParseError.UnknownSubcommand { cmd: cmd_id, name: name.clone(), suggestion: .None }
+            return cli.Usage {
+                message: cli.render_error(s, err, .Clap)
+                usage: cli.usage(s, cmd_id)
+                code: 2
+                kind: .Error { err }
+            }
+        }
+        cmd_id = child_id
+    }
+    cli.Usage {
+        message: cli.help(s, cmd_id, .Long)
+        usage: cli.usage(s, cmd_id)
+        code: 0
+        kind: .Help { level: .Long }
+    }
+}
+
+/// Formats a validation failure as a `cli.Usage` error (exit code 2) matching `cli.parse_spec` output.
+priv fn usage_error(message: str) -> cli.Usage {
+    let s = spec()
+    let err = cli.ParseError.Custom { cmd: cli.ROOT_CMD, message: message.clone() }
+    cli.Usage {
+        message: cli.render_error(s, err, .Clap)
+        usage: cli.usage(s, cli.ROOT_CMD)
+        code: 2
+        kind: .Error { err }
+    }
+}
+
+priv fn is_git_url(repo: str) -> bool {
+    repo.contains(":") || repo.starts_with("/") || repo.starts_with("./") || repo.starts_with("../")
+}
+
+priv fn repo_name_from_url(url: str) -> str {
+    let start = std.text.rskip_bytes(url, url.len(), { b => b != '/' && b != ':' })
+    let base = url[start..url.len()].clone()
+    std.text.strip_suffix(base, ".git") ?? base
+}

@@ -1,0 +1,21 @@
+Initialize a new local workspace
+
+Usage: ww init [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Workspace directory name
+
+Options:
+      --but                      Enable GitButler in repositories added to this workspace
+      --owner <USER>             Default GitHub owner/organization written to [gh] owner in
+                                 weld-workspace.toml
+      --visibility <VISIBILITY>  Default GitHub repository visibility (private, public, or internal)
+      --protocol <PROTOCOL>      Default GitHub clone protocol (ssh or https)
+      --main-branch <BRANCH>     Primary branch name for new repositories and worktree fallback
+      --ws-branch <BRANCH>       Branch checked out automatically when adding or attaching repos
+      --license <ID>             Default SPDX license identifier written to [gh] license in
+                                 weld-workspace.toml
+      --template <SPEC>          Default template repo (local dir or owner/repo) written to [gh]
+                                 template
+      --host <HOST>              Default GitHub hostname written to [gh] host in weld-workspace.toml
+  -h, --help                     Print help
